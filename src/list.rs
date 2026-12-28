@@ -31,14 +31,28 @@ impl NoteList {
         let rows = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .valign(gtk::Align::Start)
+            .build();
+        rows.add_css_class("boxed-list");
+        rows.add_css_class("notes-list");
+        let logo = gtk::Image::builder()
+            .icon_name(crate::APP_ID)
+            .pixel_size(96)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let welcome = gtk::Label::builder().label("Welcome back.").margin_bottom(24).build();
+        welcome.add_css_class("title-1");
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
             .margin_top(24)
             .margin_bottom(24)
             .margin_start(12)
             .margin_end(12)
             .build();
-        rows.add_css_class("boxed-list");
-        rows.add_css_class("notes-list");
-        let clamp = adw::Clamp::builder().maximum_size(640).child(&rows).build();
+        content.append(&logo);
+        content.append(&welcome);
+        content.append(&rows);
+        let clamp = adw::Clamp::builder().maximum_size(640).child(&content).build();
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&clamp)

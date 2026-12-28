@@ -112,7 +112,7 @@ fn align_text() {
     }
 }
 
-/// Adds the icons that are not part of the system's icon theme.
+/// Adds the icons that may be missing from the system's icon theme.
 fn add_icons() {
     gio::resources_register_include!("notebook.gresource").expect("made by the build script");
     let display = gtk::gdk::Display::default().expect("GTK is running");

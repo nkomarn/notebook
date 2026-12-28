@@ -3,4 +3,7 @@
   <gresource prefix="/xyz/kyta/Notebook/icons/scalable/actions">
     <file>notebook-link-symbolic.svg</file>
   </gresource>
+  <gresource prefix="/xyz/kyta/Notebook/icons/scalable/apps">
+    <file>xyz.kyta.Notebook.svg</file>
+  </gresource>
 </gresources>
