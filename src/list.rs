@@ -1,5 +1,6 @@
 //! The main screen: every note, most recently changed first.
 
+use crate::settings::COLOR_SCHEMES;
 use crate::store::{Note, Store};
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -90,6 +91,7 @@ impl NoteList {
             .build();
         folder.update_property(&[gtk::accessible::Property::Label("Open Notes Folder")]);
         header.pack_end(&folder);
+        header.pack_end(&color_scheme_button());
         let layout = adw::ToolbarView::builder().content(&stack).build();
         layout.add_top_bar(&header);
         let page = adw::NavigationPage::builder().title("Notebook").tag("list").child(&layout).build();
@@ -174,6 +176,31 @@ impl NoteList {
         row.add_suffix(&delete);
         row
     }
+}
+
+/// A button to choose between light and dark. The choices are drawn as circles,
+/// see `COLOR_SCHEME_CSS`.
+fn color_scheme_button() -> gtk::MenuButton {
+    let choices = gtk::Box::builder().spacing(12).build();
+    choices.add_css_class("color-schemes");
+    let labels = ["Follow System Style", "Light Style", "Dark Style"];
+    for ((name, _), label) in COLOR_SCHEMES.into_iter().zip(labels) {
+        let choice = gtk::CheckButton::builder()
+            .action_name("win.color-scheme")
+            .action_target(&name.to_variant())
+            .tooltip_text(label)
+            .build();
+        choice.add_css_class(name);
+        choice.update_property(&[gtk::accessible::Property::Label(label)]);
+        choices.append(&choice);
+    }
+    let button = gtk::MenuButton::builder()
+        .icon_name("notebook-color-scheme-symbolic")
+        .tooltip_text("Color Scheme")
+        .popover(&gtk::Popover::builder().child(&choices).build())
+        .build();
+    button.update_property(&[gtk::accessible::Property::Label("Color Scheme")]);
+    button
 }
 
 /// Whether the system clock is set to AM/PM. Desktops without this setting get

@@ -9,6 +9,14 @@ use std::path::PathBuf;
 const ZOOMS: [i32; 13] = [50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
 pub const DEFAULT_ZOOM: i32 = 100;
 
+/// The choices between light and dark, by the names they are stored under. The
+/// first is the default, and follows the system.
+pub const COLOR_SCHEMES: [(&str, adw::ColorScheme); 3] = [
+    ("system", adw::ColorScheme::Default),
+    ("light", adw::ColorScheme::ForceLight),
+    ("dark", adw::ColorScheme::ForceDark),
+];
+
 pub fn zoom_in(zoom: i32) -> Option<i32> {
     ZOOMS.into_iter().find(|z| *z > zoom)
 }
@@ -69,6 +77,17 @@ impl Settings {
 
     pub fn set_focus_mode(&self, on: bool) -> io::Result<()> {
         self.update(|keys| keys.set_boolean("editor", "focus-mode", on))
+    }
+
+    /// The name of one of the `COLOR_SCHEMES`.
+    pub fn color_scheme(&self) -> &'static str {
+        let stored = self.read().string("window", "color-scheme").unwrap_or_default();
+        let known = COLOR_SCHEMES.iter().find(|(name, _)| *name == stored);
+        known.unwrap_or(&COLOR_SCHEMES[0]).0
+    }
+
+    pub fn set_color_scheme(&self, name: &str) -> io::Result<()> {
+        self.update(|keys| keys.set_string("window", "color-scheme", name))
     }
 
     pub fn session(&self) -> Session {
@@ -148,6 +167,12 @@ mod tests {
         assert!(!settings.focus_mode());
         settings.set_focus_mode(true).unwrap();
         assert_eq!((settings.zoom(), settings.wide(), settings.focus_mode()), (90, true, true));
+        for (name, _) in COLOR_SCHEMES {
+            settings.set_color_scheme(name).unwrap();
+            assert_eq!((settings.color_scheme(), settings.zoom()), (name, 90));
+        }
+        settings.set_color_scheme("pink").unwrap();
+        assert_eq!(settings.color_scheme(), "system");
         let default =
             Session { width: 720, height: 680, maximized: false, note: None, cursor: 0, top: 0 };
         assert_eq!(settings.session(), default);

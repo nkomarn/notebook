@@ -88,6 +88,37 @@ const LIST_CSS: &str = "
     }
 ";
 
+/// The choices of `list::color_scheme_button`: circles in the colors they stand
+/// for. The selected one has a ring, and a checkmark in its lower right corner.
+const COLOR_SCHEME_CSS: &str = "
+    .color-schemes { margin: 6px; }
+    .color-schemes > checkbutton {
+        padding: 0;
+        border-radius: 50%;
+        box-shadow: inset 0 0 0 1px var(--border-color);
+    }
+    .color-schemes > checkbutton:checked { box-shadow: inset 0 0 0 2px var(--accent-bg-color); }
+    .color-schemes > .light { background: white; }
+    .color-schemes > .dark { background: #222226; }
+    .color-schemes > .system { background: linear-gradient(135deg, white 49%, #222226 51%); }
+    .color-schemes > checkbutton > radio {
+        min-width: 16px;
+        min-height: 16px;
+        margin: 28px 0 0 28px;
+        padding: 0;
+        border: none;
+        box-shadow: none;
+        background: none;
+        -gtk-icon-source: none;
+    }
+    .color-schemes > checkbutton > radio:checked {
+        background: var(--accent-bg-color);
+        color: var(--accent-fg-color);
+        -gtk-icon-source: -gtk-icontheme('object-select-symbolic');
+        -gtk-icon-size: 12px;
+    }
+";
+
 /// Styles the note list and the note text, a little softer than the default unless the user asked
 /// for high contrast.
 fn load_css(css: &gtk::CssProvider, style: &adw::StyleManager) {
@@ -98,8 +129,17 @@ fn load_css(css: &gtk::CssProvider, style: &adw::StyleManager) {
     };
     // Without a background, the window color shows through in any color scheme.
     css.load_from_string(&format!(
-        "{LIST_CSS} textview.note, textview.note > text {{ background: none; {color} }}"
+        "{LIST_CSS} {COLOR_SCHEME_CSS} textview.note, textview.note > text {{ background: none; {color} }}"
     ));
+}
+
+/// Uses one of the `COLOR_SCHEMES`. Returns whether there is one of that name.
+fn set_color_scheme(name: &str) -> bool {
+    let known = settings::COLOR_SCHEMES.into_iter().find(|(known, _)| *known == name);
+    if let Some((_, scheme)) = known {
+        adw::StyleManager::default().set_color_scheme(scheme);
+    }
+    known.is_some()
 }
 
 /// Puts letters on whole pixels. By default, GTK places them in between on some
@@ -125,6 +165,7 @@ impl App {
         add_icons();
         let css = gtk::CssProvider::new();
         let style = adw::StyleManager::default();
+        set_color_scheme(settings.color_scheme());
         load_css(&css, &style);
         let provider = css.clone();
         style.connect_dark_notify(move |style| load_css(&provider, style));
@@ -186,6 +227,23 @@ impl App {
         action("zoom-in", |app| app.zoom(settings::zoom_in(app.editor.zoom())));
         action("zoom-out", |app| app.zoom(settings::zoom_out(app.editor.zoom())));
         action("zoom-reset", |app| app.zoom(Some(settings::DEFAULT_ZOOM)));
+        let scheme = this.settings.color_scheme().to_variant();
+        let action =
+            gio::SimpleAction::new_stateful("color-scheme", Some(glib::VariantTy::STRING), &scheme);
+        let app = Rc::downgrade(&this);
+        action.connect_change_state(move |action, state| {
+            let Some(name) = state.and_then(|state| state.str()) else { return };
+            if !set_color_scheme(name) {
+                return;
+            }
+            action.set_state(&name.to_variant());
+            with(&app, |app| {
+                if let Err(e) = app.settings.set_color_scheme(name) {
+                    app.toast(&format!("Couldn’t save setting: {e}"));
+                }
+            });
+        });
+        this.window.add_action(&action);
         // Buttons that stay on or off, for all notes and the next start too.
         let toggle = |name: &str, on: bool, set: fn(&App, bool) -> io::Result<()>| {
             let action = gio::SimpleAction::new_stateful(name, None, &on.to_variant());
@@ -622,6 +680,36 @@ mod tests {
         e.open_new();
         fs::remove_file(&path).unwrap();
         wait(300);
+    }
+
+    /// Choosing between light and dark on the main page.
+    fn check_color_schemes(app: &Rc<App>) {
+        fn find<T: IsA<gtk::Widget>>(widget: &gtk::Widget, found: &mut Vec<T>) {
+            found.extend(widget.downcast_ref::<T>().cloned());
+            std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .for_each(|child| find(&child, found));
+        }
+        let manager = adw::StyleManager::default();
+        let before = manager.color_scheme();
+        let mut buttons: Vec<gtk::MenuButton> = Vec::new();
+        find(app.list.page.upcast_ref(), &mut buttons);
+        let mut choices: Vec<gtk::CheckButton> = Vec::new();
+        find(buttons[0].popover().unwrap().upcast_ref(), &mut choices);
+        assert_eq!(choices.len(), 3);
+        assert!(!app.editing());
+        for (i, dark) in [(2, Some(true)), (1, Some(false)), (0, None)] {
+            choices[i].emit_activate();
+            wait(100);
+            let (name, scheme) = settings::COLOR_SCHEMES[i];
+            assert_eq!((app.settings.color_scheme(), manager.color_scheme()), (name, scheme));
+            assert!(dark.is_none_or(|dark| manager.is_dark() == dark));
+            let selected: Vec<bool> = choices.iter().map(|choice| choice.is_active()).collect();
+            assert_eq!(selected, [i == 0, i == 1, i == 2]);
+        }
+        let pink = "pink".to_variant();
+        gio::prelude::ActionGroupExt::activate_action(&app.window, "color-scheme", Some(&pink));
+        assert_eq!(app.settings.color_scheme(), "system");
+        manager.set_color_scheme(before);
     }
 
     /// Making, changing and using links.
@@ -1241,6 +1329,7 @@ mod tests {
         manager.set_color_scheme(adw::ColorScheme::ForceDark);
         app.navigation.pop();
         wait(400);
+        check_color_schemes(&app);
         screenshot(&app, "list-dark.png");
         manager.set_color_scheme(adw::ColorScheme::ForceLight);
         screenshot(&app, "list-light.png");
@@ -1385,6 +1474,14 @@ mod tests {
         app.show_editor();
         toggle_focus();
         assert!(app.settings.focus_mode());
+        for (name, scheme) in settings::COLOR_SCHEMES.into_iter().rev() {
+            app.settings.set_color_scheme(name).unwrap();
+            manager.set_color_scheme(adw::ColorScheme::PreferDark);
+            let next =
+                App::new(&gtk_app, Store::new(dir.clone()), Settings::new(data.join("config")));
+            assert_eq!(manager.color_scheme(), scheme);
+            next.window.destroy();
+        }
         let next = App::new(&gtk_app, Store::new(dir.clone()), Settings::new(data.join("config")));
         assert_eq!(next.editor.zoom(), 150);
         assert_eq!(next.window.action_state("wide"), Some(true.to_variant()));

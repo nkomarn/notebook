@@ -23,7 +23,8 @@ another app.
 - Saves as you type
 - Focus mode, which grays out everything but the current line
 - Adjustable zoom, and optional full-width text
-- Follows the system's light or dark style, monospace font and clock format
+- Follows the system's light or dark style, or always uses the one you pick
+- Follows the system's monospace font and clock format
 
 ## Install
 
@@ -68,8 +69,8 @@ Syntax the editor has no visual form for (images, code, tables) is shown as text
 and kept as is.
 
 Zoom, full width and focus mode apply to all notes and are remembered, as are the
-window size and your place in the note that was open. These settings are stored
-separately, in `~/.config/notebook/settings.ini`.
+color scheme, the window size and your place in the note that was open. These
+settings are stored separately, in `~/.config/notebook/settings.ini`.
 
 ## Backup and sync
 
