@@ -148,6 +148,16 @@ struct Tags {
     check: gtk::TextTag,
 }
 
+/// How long the toolbar stays after it was last needed.
+const TOOLBAR_DELAY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2500 });
+/// How near the bottom of the page the mouse brings it back.
+const TOOLBAR_REACH: f64 = 100.0;
+
+/// How far a place in the controller's widget is from its bottom.
+fn height_below(controller: &impl IsA<gtk::EventController>, y: f64) -> f64 {
+    controller.widget().map_or(f64::MAX, |widget| f64::from(widget.height()) - y)
+}
+
 pub struct Editor {
     pub page: adw::NavigationPage,
     pub view: NoteView,
@@ -196,6 +206,12 @@ pub struct Editor {
     sources: RefCell<Sources>,
     save_timer: RefCell<Option<glib::SourceId>>,
     unsaved_since: Cell<Option<Instant>>,
+
+    /// Fades away when it is not needed.
+    toolbar: gtk::Box,
+    toolbar_timer: RefCell<Option<glib::SourceId>>,
+    /// Where the mouse was last seen on the page.
+    pointer: Cell<Option<(f64, f64)>>,
 
     title_stack: gtk::Stack,
     title_button: gtk::Button,
@@ -411,6 +427,7 @@ impl Editor {
 
         let toolbar = gtk::Box::builder().halign(gtk::Align::Center).build();
         toolbar.add_css_class("toolbar");
+        toolbar.add_css_class("note-toolbar");
         let add = |button: &gtk::Button, icon: &str, tooltip: &str| {
             button.set_icon_name(icon);
             button.set_tooltip_text(Some(tooltip));
@@ -463,6 +480,7 @@ impl Editor {
             .vexpand(true)
             .child(&clamp)
             .build();
+        scroller.add_css_class("note-scroller");
         let layout = adw::ToolbarView::builder().content(&scroller).build();
         let title_label = gtk::Label::builder()
             .ellipsize(pango::EllipsizeMode::End)
@@ -546,6 +564,9 @@ impl Editor {
             sources: RefCell::default(),
             save_timer: RefCell::default(),
             unsaved_since: Cell::default(),
+            toolbar,
+            toolbar_timer: RefCell::default(),
+            pointer: Cell::default(),
             title_stack,
             title_button,
             title_label,
@@ -567,14 +588,15 @@ impl Editor {
         });
         editor.set_zoom(DEFAULT_ZOOM);
         editor.set_wide(false);
-        editor.connect();
+        editor.connect(&layout);
         editor.show("");
         editor
     }
 
-    fn connect(self: &Rc<Self>) {
+    fn connect(self: &Rc<Self>, layout: &adw::ToolbarView) {
         self.connect_title();
         self.connect_links();
+        self.connect_toolbar(&layout);
         for (button, keep_mine) in [(&self.keep_button, true), (&self.disk_button, false)] {
             let this = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -1858,6 +1880,95 @@ impl Editor {
         }
     }
 
+    /// Shows the toolbar when a note opens, and when the mouse, a finger or the
+    /// keyboard focus gets near it.
+    fn connect_toolbar(self: &Rc<Self>, layout: &adw::ToolbarView) {
+        let this = Rc::downgrade(self);
+        self.page.connect_showing(move |_| with(&this, |e| e.show_toolbar()));
+
+        let motion = gtk::EventControllerMotion::new();
+        let this = Rc::downgrade(self);
+        motion.connect_enter(move |motion, x, y| {
+            with(&this, |e| e.pointer_moved(x, height_below(motion, y)));
+        });
+        let this = Rc::downgrade(self);
+        motion.connect_motion(move |motion, x, y| {
+            with(&this, |e| e.pointer_moved(x, height_below(motion, y)));
+        });
+        let this = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            with(&this, |e| {
+                e.pointer.set(None);
+                e.hide_toolbar_later();
+            });
+        });
+        layout.add_controller(motion);
+
+        // Touch screens send no motion.
+        let press = gtk::GestureClick::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .touch_only(true)
+            .build();
+        let this = Rc::downgrade(self);
+        press.connect_pressed(move |press, _, _, y| {
+            if height_below(press, y) <= TOOLBAR_REACH {
+                with(&this, |e| e.show_toolbar());
+            }
+        });
+        layout.add_controller(press);
+
+        let focus = gtk::EventControllerFocus::new();
+        let this = Rc::downgrade(self);
+        focus.connect_contains_focus_notify(move |_| with(&this, |e| e.show_toolbar()));
+        self.toolbar.add_controller(focus);
+
+        // Typing means the mouse was only left there.
+        let this = Rc::downgrade(self);
+        self.buffer.connect_changed(move |_| {
+            with(&this, |e| {
+                if e.toolbar_timer.borrow().is_none() {
+                    e.hide_toolbar_later();
+                }
+            });
+        });
+    }
+
+    /// The mouse is now this far from the left and the bottom of the page.
+    fn pointer_moved(self: &Rc<Self>, x: f64, below: f64) {
+        // GTK also reports a mouse at rest when something under it changes.
+        if self.pointer.replace(Some((x, below))) == Some((x, below)) {
+            return;
+        }
+        if below > TOOLBAR_REACH {
+            return;
+        }
+        self.show_toolbar();
+        if below <= f64::from(self.toolbar.height())
+            && let Some(timer) = self.toolbar_timer.take()
+        {
+            timer.remove();
+        }
+    }
+
+    fn show_toolbar(self: &Rc<Self>) {
+        self.page.remove_css_class("toolbar-away");
+        self.toolbar.set_can_target(true);
+        self.hide_toolbar_later();
+    }
+
+    fn hide_toolbar_later(self: &Rc<Self>) {
+        if !self.toolbar.can_target() {
+            return;
+        }
+        self.run_later(|e| &e.toolbar_timer, TOOLBAR_DELAY, |e| {
+            if e.toolbar.focus_child().is_none() {
+                e.page.add_css_class("toolbar-away");
+                // Its buttons can't be pressed unseen.
+                e.toolbar.set_can_target(false);
+            }
+        });
+    }
+
     /// Calls `run` after a delay, instead of what this timer was to do before.
     fn run_later(
         self: &Rc<Self>,
@@ -2851,6 +2962,36 @@ pub mod tests {
                     assert!((gap / scale - CHECK_INDENT).abs() <= 2.0, "{gap} at {scale}");
                 }
             }
+        }
+
+        /// The toolbar comes and goes with the mouse and typing.
+        pub fn check_toolbar(self: &Rc<Self>, wait: fn(u64)) {
+            let delay = TOOLBAR_DELAY.as_millis() as u64 + 200;
+            let shown = || {
+                assert_ne!(self.toolbar.can_target(), self.page.has_css_class("toolbar-away"));
+                self.toolbar.can_target()
+            };
+            self.show_toolbar();
+            assert!(shown());
+            wait(delay);
+            assert!(!shown());
+            // Elsewhere on the page, then near the toolbar.
+            self.pointer_moved(9.0, TOOLBAR_REACH + 1.0);
+            assert!(!shown());
+            self.pointer_moved(9.0, TOOLBAR_REACH);
+            assert!(shown());
+            wait(delay);
+            assert!(!shown());
+            // Stays while the mouse is on it, until something is typed.
+            self.pointer_moved(9.0, 10.0);
+            wait(delay);
+            assert!(shown());
+            self.type_text("x");
+            self.pointer_moved(9.0, 10.0);
+            wait(delay);
+            assert!(!shown());
+            self.type_text("y");
+            assert!(!shown());
         }
 
         pub fn go_to_line(&self, line: i32) {

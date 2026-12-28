@@ -119,6 +119,14 @@ const COLOR_SCHEME_CSS: &str = "
     }
 ";
 
+/// Fades the toolbar below a note, and the line above it. Without animations, it goes at once.
+const TOOLBAR_CSS: &str = "
+    .note-toolbar { transition: opacity 250ms ease-out; }
+    .note-scroller > undershoot.bottom { transition: box-shadow 250ms ease-out; }
+    .toolbar-away .note-toolbar { opacity: 0; }
+    .toolbar-away .note-scroller > undershoot.bottom { background: none; box-shadow: none; }
+";
+
 /// Styles the note list and the note text, a little softer than the default unless the user asked
 /// for high contrast.
 fn load_css(css: &gtk::CssProvider, style: &adw::StyleManager) {
@@ -129,7 +137,8 @@ fn load_css(css: &gtk::CssProvider, style: &adw::StyleManager) {
     };
     // Without a background, the window color shows through in any color scheme.
     css.load_from_string(&format!(
-        "{LIST_CSS} {COLOR_SCHEME_CSS} textview.note, textview.note > text {{ background: none; {color} }}"
+        "{LIST_CSS} {COLOR_SCHEME_CSS} {TOOLBAR_CSS}
+        textview.note, textview.note > text {{ background: none; {color} }}"
     ));
 }
 
@@ -1465,6 +1474,7 @@ mod tests {
 
         manager.set_color_scheme(adw::ColorScheme::ForceDark);
         check_nested(&app, &dir);
+        app.editor.check_toolbar(wait);
         check_links(&app, &dir);
         check_sync(&app, &dir, &data.join("Trash/files"));
 

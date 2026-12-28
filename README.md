@@ -23,6 +23,7 @@ another app.
 - Saves as you type
 - Focus mode, which grays out everything but the current line
 - Adjustable zoom, and optional full-width text
+- A toolbar that fades away until you move the mouse towards it
 - Follows the system's light or dark style, or always uses the one you pick
 - Follows the system's monospace font and clock format
 
