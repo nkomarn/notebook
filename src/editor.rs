@@ -35,6 +35,8 @@ const TITLE_WIDTH: i32 = 36;
 const TEXT_WIDTH: i32 = 760;
 const MARGINS_FROM: i32 = 400;
 const MAX_HISTORY: usize = 200;
+/// GTK's emoji picker takes hundreds of megabytes, and never gives them back.
+const NO_PICKER: gtk::InputHints = gtk::InputHints::NO_EMOJI;
 /// A note is laid out once nothing has moved for this many frames.
 const PLACE_FRAMES: u32 = 20;
 const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -393,6 +395,9 @@ impl Editor {
         let view = NoteView::new(&buffer, &tags.check, faint);
         view.set_underlined(vec![tags.link.clone(), tags.underline.clone()]);
         view.set_monospace(true);
+        view.set_input_hints(NO_PICKER);
+        // The hint only hides the menu item, not the shortcut.
+        view.connect_insert_emoji(|view| view.stop_signal_emission_by_name("insert-emoji"));
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_top_margin(18);
         view.set_bottom_margin(48);
@@ -488,7 +493,8 @@ impl Editor {
             .focus_on_click(false)
             .build();
         title_button.add_css_class("flat");
-        let title_entry = gtk::Entry::builder().max_width_chars(TITLE_WIDTH).build();
+        let title_entry =
+            gtk::Entry::builder().max_width_chars(TITLE_WIDTH).input_hints(NO_PICKER).build();
         title_entry.update_property(&[gtk::accessible::Property::Label("Title")]);
         let title_stack = gtk::Stack::builder()
             .hhomogeneous(false)
@@ -992,11 +998,13 @@ impl Editor {
         }
 
         let text = adw::EntryRow::builder().title("Text").activates_default(true).build();
+        text.set_input_hints(NO_PICKER);
         text.set_text(&before);
         // Several lines stay as they are.
         text.set_visible(!before.contains('\n'));
         let address = adw::EntryRow::builder().title("Address").activates_default(true).build();
         address.set_input_purpose(gtk::InputPurpose::Url);
+        address.set_input_hints(NO_PICKER);
         address.set_text(old.as_deref().unwrap_or_default());
         let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
         rows.add_css_class("boxed-list");
