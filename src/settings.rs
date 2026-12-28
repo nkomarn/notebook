@@ -17,6 +17,24 @@ pub fn zoom_out(zoom: i32) -> Option<i32> {
     ZOOMS.into_iter().rev().find(|z| *z < zoom)
 }
 
+/// How the app looked when it was last used.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Session {
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+    /// File name of the open note, or None for the note list.
+    pub note: Option<String>,
+    /// Where the cursor is in it, and which text is at the top of the window.
+    /// Both are counted in characters.
+    pub cursor: i32,
+    pub top: i32,
+}
+
+const DEFAULT_SIZE: (i32, i32) = (720, 680);
+/// Larger sizes than this can only be mistakes.
+const MAX_SIZE: i32 = 16384;
+
 pub struct Settings {
     file: PathBuf,
 }
@@ -59,6 +77,40 @@ impl Settings {
         store::save(&self.file, &keys.to_data())
     }
 
+    pub fn session(&self) -> Session {
+        let keys = self.read();
+        let size = |key, default| {
+            let size = keys.integer("window", key).ok();
+            size.filter(|size| (1..=MAX_SIZE).contains(size)).unwrap_or(default)
+        };
+        Session {
+            width: size("width", DEFAULT_SIZE.0),
+            height: size("height", DEFAULT_SIZE.1),
+            maximized: keys.boolean("window", "maximized").unwrap_or(false),
+            note: keys.string("window", "note").ok().map(Into::into),
+            cursor: keys.integer("window", "cursor").unwrap_or(0).max(0),
+            top: keys.integer("window", "top").unwrap_or(0).max(0),
+        }
+    }
+
+    pub fn set_session(&self, session: &Session) -> io::Result<()> {
+        if self.session() == *session {
+            return Ok(());
+        }
+        let keys = self.read();
+        keys.set_integer("window", "width", session.width);
+        keys.set_integer("window", "height", session.height);
+        keys.set_boolean("window", "maximized", session.maximized);
+        keys.set_integer("window", "cursor", session.cursor);
+        keys.set_integer("window", "top", session.top);
+        match &session.note {
+            Some(note) => keys.set_string("window", "note", note),
+            // Fails if there was none before.
+            None => drop(keys.remove_key("window", "note")),
+        }
+        store::save(&self.file, &keys.to_data())
+    }
+
     /// The stored settings, or none if the file is missing or damaged.
     fn read(&self) -> glib::KeyFile {
         let keys = glib::KeyFile::new();
@@ -95,6 +147,18 @@ mod tests {
         assert!(!settings.focus_mode());
         settings.set_focus_mode(true).unwrap();
         assert_eq!((settings.zoom(), settings.wide(), settings.focus_mode()), (90, true, true));
+        let default =
+            Session { width: 720, height: 680, maximized: false, note: None, cursor: 0, top: 0 };
+        assert_eq!(settings.session(), default);
+        let note = Some("a; b=é .md".to_string());
+        let session =
+            Session { width: 900, height: 500, maximized: true, note, cursor: 12, top: 3 };
+        settings.set_session(&session).unwrap();
+        assert_eq!((settings.session(), settings.zoom()), (session.clone(), 90));
+        settings.set_session(&Session { note: None, ..session.clone() }).unwrap();
+        assert_eq!(settings.session().note, None);
+        fs::write(dir.join("settings.ini"), "[window]\nwidth=0\nheight=99999999\ncursor=-1\ntop=x\n").unwrap();
+        assert_eq!(settings.session(), default);
         fs::remove_dir_all(dir).unwrap();
     }
 

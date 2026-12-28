@@ -5,7 +5,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -98,6 +98,10 @@ impl NoteList {
             }
         });
         list
+    }
+
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        self.store.find(name)
     }
 
     pub fn folder(&self) -> io::Result<&Path> {

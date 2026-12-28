@@ -30,6 +30,13 @@ impl Store {
         Ok(&self.dir)
     }
 
+    /// The path of the note with this file name, if it still exists.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        // Only plain names, so nothing outside the folder is opened.
+        let plain = Path::new(name).file_name().is_some_and(|file| file == name);
+        Some(self.dir.join(name)).filter(|path| plain && path.is_file())
+    }
+
     /// All readable notes, most recently changed first.
     pub fn list(&self) -> io::Result<Vec<Note>> {
         let entries = match fs::read_dir(&self.dir) {
@@ -169,6 +176,12 @@ mod tests {
         let a = store.create("# First\n\n- [ ] milk\n").unwrap();
         let b = store.create("# **Second**\n").unwrap();
         assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert_eq!(store.find(name), Some(a.clone()));
+        let outside = format!("../{}/{name}", dir.file_name().unwrap().to_str().unwrap());
+        for name in ["gone.md", "", "..", outside.as_str(), a.to_str().unwrap()] {
+            assert_eq!(store.find(name), None, "{name}");
+        }
         fs::write(dir.join("binary.md"), [0xff, 0xfe]).unwrap();
         fs::write(dir.join("other.txt"), "x").unwrap();
 

@@ -35,6 +35,9 @@ const TITLE_WIDTH: i32 = 36;
 const TEXT_WIDTH: i32 = 760;
 const MARGINS_FROM: i32 = 400;
 const MAX_HISTORY: usize = 200;
+/// A note is laid out once nothing has moved for this many frames.
+const PLACE_FRAMES: u32 = 20;
+const PLACE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pixels at 100 % zoom.
 const LIST_INDENT: f64 = 24.0;
 /// How much further in each level of a list is.
@@ -161,6 +164,10 @@ pub struct Editor {
     follow_cursor: Cell<Option<bool>>,
     /// Frames shown since the last zoom.
     zoom_frames: Cell<u32>,
+    /// The text to keep at the top of the window until the note is laid out.
+    place: gtk::TextMark,
+    /// When to give up on that. None if there is nothing to wait for.
+    place_until: Cell<Option<Instant>>,
 
     store: Store,
     path: RefCell<Option<PathBuf>>,
@@ -437,6 +444,7 @@ impl Editor {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
         let top = buffer.create_mark(None, &buffer.start_iter(), true);
+        let place = buffer.create_mark(None, &buffer.start_iter(), true);
 
         let clamp = adw::ClampScrollable::builder().child(&view).build();
         let scroller = gtk::ScrolledWindow::builder()
@@ -509,6 +517,8 @@ impl Editor {
             top,
             follow_cursor: Cell::default(),
             zoom_frames: Cell::default(),
+            place,
+            place_until: Cell::default(),
             store,
             path: RefCell::default(),
             saved: RefCell::default(),
@@ -690,6 +700,20 @@ impl Editor {
             });
         });
         self.view.add_controller(click);
+
+        // Whatever the user does is more important than going back to a place.
+        let any = gtk::EventControllerLegacy::new();
+        any.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        any.connect_event(move |_, event| {
+            use gdk::EventType as E;
+            let kinds = [E::KeyPress, E::ButtonPress, E::Scroll, E::TouchBegin, E::TouchpadHold];
+            if kinds.contains(&event.event_type()) {
+                with(&this, |e| e.place_until.set(None));
+            }
+            glib::Propagation::Proceed
+        });
+        self.page.add_controller(any);
 
         let motion = gtk::EventControllerMotion::new();
         let this = Rc::downgrade(self);
@@ -1043,6 +1067,7 @@ impl Editor {
         });
         self.follow_cursor.set(Some(follow_cursor));
         self.zoom_frames.set(0);
+        self.place_until.set(None);
 
         let scale = f64::from(percent) / 100.0;
         let pixels = |size: f64| (size * scale).round() as i32;
@@ -1074,7 +1099,9 @@ impl Editor {
         if frames < 2 {
             return glib::ControlFlow::Continue;
         }
-        if self.follow_cursor.get() == Some(true) {
+        if self.place_until.get().is_some() {
+            // Going to another place already.
+        } else if self.follow_cursor.get() == Some(true) {
             self.view.scroll_to_mark(&self.buffer.get_insert(), 0.05, false, 0.0, 0.0);
         } else {
             self.view.scroll_to_mark(&self.top, 0.0, true, 0.0, 0.0);
@@ -1101,12 +1128,73 @@ impl Editor {
         Ok(())
     }
 
+    /// The file name of the open note, if it was saved yet.
+    pub fn file_name(&self) -> Option<String> {
+        Some(self.path.borrow().as_ref()?.file_name()?.to_str()?.into())
+    }
+
+    /// The positions of the cursor and of the text at the top of the window.
+    pub fn place(&self) -> (i32, i32) {
+        if self.place_until.get().is_some() {
+            // Not there yet.
+            return (self.cursor().offset(), self.buffer.iter_at_mark(&self.place).offset());
+        }
+        let y = self.view.visible_rect().y();
+        let (mut top, _) = self.view.line_at_y(y);
+        loop {
+            // Long lines are wrapped, so look for the right part.
+            let area = self.view.iter_location(&top);
+            if area.y() + area.height() > y || !self.view.forward_display_line(&mut top) {
+                break;
+            }
+        }
+        // At the very top, there is a margin above the text.
+        let scrolled = self.view.vadjustment().is_some_and(|a| a.value() > 0.0);
+        (self.cursor().offset(), if scrolled { top.offset() } else { 0 })
+    }
+
+    /// Goes back to what `place` returned. The note may be shorter by now.
+    pub fn go_to_place(self: &Rc<Self>, (cursor, top): (i32, i32)) {
+        self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
+        self.buffer.move_mark(&self.place, &self.buffer.iter_at_offset(top));
+        let running = self.place_until.replace(Some(Instant::now() + PLACE_TIMEOUT)).is_some();
+        if running {
+            return;
+        }
+        // Long notes are laid out bit by bit, which moves everything below. So
+        // stay with the text until that is done.
+        let (this, still, height) = (Rc::downgrade(self), Cell::new(0), Cell::new(0.0));
+        self.view.add_tick_callback(move |view, _| {
+            let (Some(e), Some(scroll)) = (this.upgrade(), view.vadjustment()) else {
+                return glib::ControlFlow::Break;
+            };
+            let Some(until) = e.place_until.get() else { return glib::ControlFlow::Break };
+            let at = e.buffer.iter_at_mark(&e.place);
+            let off = if at.is_start() {
+                // Includes the margin above the text.
+                -scroll.value()
+            } else {
+                f64::from(view.iter_location(&at).y() - view.visible_rect().y())
+            };
+            let before = scroll.value();
+            scroll.set_value(before + off);
+            let moved = scroll.value() != before || height.replace(scroll.upper()) != scroll.upper();
+            still.set(if moved { 0 } else { still.get() + 1 });
+            if still.get() < PLACE_FRAMES && Instant::now() < until {
+                return glib::ControlFlow::Continue;
+            }
+            e.place_until.set(None);
+            glib::ControlFlow::Break
+        });
+    }
+
     pub fn open_new(self: &Rc<Self>) {
         self.path.replace(None);
         self.show("");
     }
 
     fn show(self: &Rc<Self>, text: &str) {
+        self.place_until.set(None);
         self.finish_rename(false);
         self.cancel_timer();
         self.cancel_title_timer();
@@ -2253,6 +2341,10 @@ pub mod tests {
         pub fn fading(&self) -> bool {
             (0..self.buffer.line_count())
                 .any(|line| (1..FADE_STEPS).contains(&self.shade(&self.line_start(line))))
+        }
+
+        pub fn is_placing(&self) -> bool {
+            self.place_until.get().is_some()
         }
 
         /// The cursor is as tall in front of a mark as in the text after it.

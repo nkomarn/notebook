@@ -9,7 +9,7 @@ use adw::prelude::*;
 use editor::{Editor, Format, SaveError};
 use gtk::{gio, glib};
 use list::NoteList;
-use settings::Settings;
+use settings::{Session, Settings};
 use std::cell::{OnceCell, RefCell};
 use std::io;
 use std::rc::{Rc, Weak};
@@ -126,6 +126,7 @@ impl App {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
 
+        let session = settings.session();
         let this = Rc::new_cyclic(|this: &Weak<Self>| {
             let error = |this: &Weak<Self>| {
                 let this = this.clone();
@@ -146,8 +147,9 @@ impl App {
             let window = adw::ApplicationWindow::builder()
                 .application(app)
                 .title("Notebook")
-                .default_width(720)
-                .default_height(680)
+                .default_width(session.width)
+                .default_height(session.height)
+                .maximized(session.maximized)
                 .width_request(420)
                 .height_request(300)
                 .content(&toasts)
@@ -230,7 +232,26 @@ impl App {
             });
         });
         this.list.refresh();
+        // Notes that are gone or can't be read just leave the list open.
+        let note = session.note.and_then(|name| this.list.find(&name));
+        if note.is_some_and(|path| this.editor.open(&path).is_ok()) {
+            this.show_editor();
+            this.editor.go_to_place((session.cursor, session.top));
+        }
         this
+    }
+
+    /// Stores what to bring back at the next start.
+    fn remember(&self) {
+        // While maximized, this is still the size from before.
+        let (width, height) = self.window.default_size();
+        let note = self.editor.file_name().filter(|_| self.editing());
+        let (cursor, top) = if note.is_some() { self.editor.place() } else { (0, 0) };
+        let maximized = self.window.is_maximized();
+        let session = Session { width, height, maximized, note, cursor, top };
+        if let Err(e) = self.settings.set_session(&session) {
+            self.toast(&format!("Couldn’t save window state: {e}"));
+        }
     }
 
     fn focused(&self) {
@@ -247,6 +268,10 @@ impl App {
 
     fn unfocused(self: &Rc<Self>) {
         self.editor.save_pending();
+        // Not only when closing, as logging out may not wait for that.
+        if self.window.is_mapped() {
+            self.remember();
+        }
         let app = Rc::downgrade(self);
         let timer = glib::timeout_add_local_once(TRIM_DELAY, move || {
             with(&app, |app| {
@@ -412,7 +437,10 @@ impl App {
 
     fn close(self: &Rc<Self>) -> glib::Propagation {
         let e = match self.editor.save() {
-            Ok(()) => return glib::Propagation::Proceed,
+            Ok(()) => {
+                self.remember();
+                return glib::Propagation::Proceed;
+            }
             Err(SaveError::Conflict) => {
                 self.ask_version(|app| app.window.close());
                 return glib::Propagation::Stop;
@@ -1175,6 +1203,85 @@ mod tests {
         wait(500);
         assert!(next.editor.unfocused().is_empty());
         assert!(!next.settings.focus_mode());
+
+        // Starting again brings back the window and what was open in it.
+        let settled = |app: &App| {
+            let start = Instant::now();
+            while app.editor.is_placing() {
+                assert!(start.elapsed() < Duration::from_secs(9), "never laid out");
+                wait(20);
+            }
+        };
+        let start = || {
+            let settings = Settings::new(data.join("config"));
+            let app = App::new(&gtk_app, Store::new(dir.clone()), settings);
+            app.window.present();
+            wait(500);
+            settled(&app);
+            app
+        };
+        next.window.set_default_size(800, 520);
+        wait(300);
+        next.window.close();
+        let next = start();
+        assert_eq!((next.window.width(), next.window.height()), (800, 520));
+        assert!(next.editing());
+        assert_eq!(next.editor.shown(), "one\ntwo\nthree");
+        next.window.maximize();
+        wait(500);
+        assert!(next.window.width() > 800);
+        next.navigation.pop();
+        wait(400);
+        next.window.close();
+        let next = start();
+        assert!(next.window.is_maximized() && !next.editing());
+        let mut next = next;
+        next.window.unmaximize();
+        wait(500);
+        assert_eq!((next.window.width(), next.window.height()), (800, 520));
+        // The cursor and scroll position too, at another size and zoom as well.
+        let line = "some words that take more than one line in a window this wide, or so";
+        fs::write(&path, format!("{line}\n").repeat(100)).unwrap();
+        next.editor.open(&path).unwrap();
+        next.show_editor();
+        wait(300);
+        for (cursor, top, zoom, width) in
+            [(0, 0, 100, 800), (30, 0, 100, 800), (3500, 3450, 100, 800), (3500, 3450, 150, 600), (10, 5000, 100, 800)]
+        {
+            next.editor.go_to_place((cursor, top));
+            settled(&next);
+            let place = next.editor.place();
+            assert!(place.0 == cursor && (place.1 - top).abs() < 80, "{place:?} for {top}");
+            next.settings.set_zoom(zoom).unwrap();
+            next.window.set_default_size(width, 520);
+            next.window.close();
+            let kept = next.settings.session();
+            next = start();
+            let place = next.editor.place();
+            assert_eq!(place.0, cursor);
+            // Lines can break elsewhere, but it is the same part.
+            assert!((place.1 - kept.top).abs() < 80, "{place:?} for {kept:?}");
+            // Starting over and over must not move it.
+            next.window.close();
+            next = start();
+            assert_eq!(next.editor.place(), place);
+        }
+        // Even if the note got shorter.
+        next.window.close();
+        fs::write(&path, "short\n").unwrap();
+        next = start();
+        assert_eq!((next.editor.shown().as_str(), next.editor.place().1), ("short", 0));
+        // New notes count once they have a file, and deleted ones do not.
+        next.new_note();
+        next.unfocused();
+        assert_eq!(next.settings.session().note, None);
+        next.editor.type_text("newest");
+        next.unfocused();
+        let name = next.settings.session().note.expect("a saved note");
+        next.window.close();
+        fs::remove_file(dir.join(name)).unwrap();
+        let next = start();
+        assert!(!next.editing());
         next.window.destroy();
 
         app.window.destroy();
