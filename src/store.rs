@@ -62,18 +62,23 @@ impl Store {
 
     /// Saves a brand new note and returns the path it was given.
     pub fn create(&self, text: &str) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.dir)?;
         let now = glib::DateTime::now_local().and_then(|t| t.format("%Y-%m-%d-%H%M%S"));
         let stem = now.map_err(io::Error::other)?;
-        let mut path = self.dir.join(format!("{stem}.md"));
-        let mut n = 2;
-        while path.exists() {
-            path = self.dir.join(format!("{stem}-{n}.md"));
-            n += 1;
-        }
+        let path = unused_path(&self.dir, &stem);
         save(&path, text)?;
         Ok(path)
     }
+}
+
+/// The path for a new note with this name, which gets a number if taken.
+fn unused_path(dir: &Path, stem: &str) -> PathBuf {
+    let mut path = dir.join(format!("{stem}.md"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{n}.md"));
+        n += 1;
+    }
+    path
 }
 
 fn read_note(path: &Path) -> io::Result<Note> {
@@ -143,12 +148,7 @@ pub fn trash(path: &Path) -> Result<(), glib::Error> {
 /// separate note.
 pub fn trash_copy(path: &Path, text: &str) -> io::Result<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut copy = path.with_file_name(format!("{stem}-other.md"));
-    let mut n = 2;
-    while copy.exists() {
-        copy = path.with_file_name(format!("{stem}-other-{n}.md"));
-        n += 1;
-    }
+    let copy = unused_path(path.parent().unwrap_or(path), &format!("{stem}-other"));
     save(&copy, text)?;
     trash(&copy).map_err(|e| {
         let _ = fs::remove_file(&copy);

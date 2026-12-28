@@ -284,13 +284,10 @@ fn parse_prefix(text: &str) -> (Kind, &str) {
     if !is_rule(text) {
         if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|p| text.strip_prefix(p)) {
             for (mark, done) in [("[ ]", false), ("[x]", true), ("[X]", true)] {
-                if let Some(rest) = item.strip_prefix(mark) {
-                    if let Some(rest) = rest.strip_prefix(' ') {
-                        return (Kind::Check(done), rest);
-                    }
-                    if rest.is_empty() {
-                        return (Kind::Check(done), rest);
-                    }
+                if let Some(rest) = item.strip_prefix(mark)
+                    && (rest.is_empty() || rest.starts_with(' '))
+                {
+                    return (Kind::Check(done), rest.strip_prefix(' ').unwrap_or(rest));
                 }
             }
             return (Kind::Bullet, item);
@@ -326,7 +323,7 @@ fn to_spans(chars: &[Char]) -> Vec<Span> {
 // ---- Inline parsing -------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
-enum Attr {
+pub enum Attr {
     Bold,
     Italic,
     Underline,
@@ -343,7 +340,7 @@ const TAGS: [(&str, Attr, bool); 6] = [
 ];
 
 impl Style {
-    fn get(self, attr: Attr) -> bool {
+    pub fn get(self, attr: Attr) -> bool {
         match attr {
             Attr::Bold => self.bold,
             Attr::Italic => self.italic,
@@ -351,7 +348,7 @@ impl Style {
         }
     }
 
-    fn set(&mut self, attr: Attr, on: bool) {
+    pub fn set(&mut self, attr: Attr, on: bool) {
         match attr {
             Attr::Bold => self.bold = on,
             Attr::Italic => self.italic = on,

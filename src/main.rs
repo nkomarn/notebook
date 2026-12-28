@@ -6,9 +6,10 @@ mod store;
 mod view;
 
 use adw::prelude::*;
-use editor::{Editor, Format, SaveError};
+use editor::{Editor, SaveError};
 use gtk::{gio, glib};
 use list::NoteList;
+use markdown::Attr;
 use settings::{Session, Settings};
 use std::cell::{OnceCell, RefCell};
 use std::io;
@@ -175,9 +176,9 @@ impl App {
         };
         action("new", Self::new_note);
         action("open-folder", Self::open_folder);
-        action("bold", |app| app.edit(|e| e.toggle_format(Format::Bold)));
-        action("italic", |app| app.edit(|e| e.toggle_format(Format::Italic)));
-        action("underline", |app| app.edit(|e| e.toggle_format(Format::Underline)));
+        action("bold", |app| app.edit(|e| e.toggle_format(Attr::Bold)));
+        action("italic", |app| app.edit(|e| e.toggle_format(Attr::Italic)));
+        action("underline", |app| app.edit(|e| e.toggle_format(Attr::Underline)));
         action("link", |app| app.edit(|e| e.edit_link()));
         action("check", |app| app.edit(|e| e.toggle_check_at_cursor()));
         action("undo", |app| app.edit(|e| e.undo()));
@@ -214,7 +215,7 @@ impl App {
         this.editor.set_focus_mode(this.settings.focus_mode());
         this.editor.set_wide(this.settings.wide());
         let app = Rc::downgrade(&this);
-        this.editor.connect_renaming(move |_| with(&app, |app| app.enable_editing()));
+        this.editor.connect_renaming(move || with(&app, |app| app.enable_editing()));
         let app = Rc::downgrade(&this);
         this.window.connect_visible_dialog_notify(move |_| with(&app, |app| app.enable_editing()));
         this.show_zoom(this.settings.zoom());
@@ -374,19 +375,22 @@ impl App {
     }
 
     fn left_editor(self: &Rc<Self>) {
-        if let Err(e) = self.editor.save() {
-            // Return to the note rather than losing what was written.
-            self.show_editor();
-            match e {
-                SaveError::Conflict => self.ask_version(|app| {
-                    app.navigation.pop();
-                }),
-                e => self.toast(&format!("Couldn’t save note: {e}")),
-            }
-        } else {
-            self.editor.forget_history();
+        match self.editor.save() {
+            Ok(()) => self.editor.forget_history(),
+            Err(e) => self.return_to_editor(e),
         }
         self.list.refresh();
+    }
+
+    /// Shows the note again rather than losing what was written.
+    fn return_to_editor(self: &Rc<Self>, e: SaveError) {
+        self.show_editor();
+        match e {
+            SaveError::Conflict => self.ask_version(|app| {
+                app.navigation.pop();
+            }),
+            e => self.toast(&format!("Couldn’t save note: {e}")),
+        }
     }
 
     /// Asks which version of the open note to keep, then goes on with what the
@@ -473,7 +477,7 @@ impl App {
         let app = Rc::downgrade(self);
         dialog.connect_response(Some("discard"), move |_, _| {
             with(&app, |app| {
-                app.editor.discard();
+                app.editor.open_new();
                 app.window.close();
             });
         });
@@ -482,9 +486,11 @@ impl App {
     }
 }
 
-fn with(app: &Weak<App>, f: impl FnOnce(&Rc<App>)) {
-    if let Some(app) = app.upgrade() {
-        f(&app);
+/// Runs `f` if this still exists. Handlers hold weak references, as strong ones
+/// would keep what they belong to alive forever.
+fn with<T>(this: &Weak<T>, f: impl FnOnce(&Rc<T>)) {
+    if let Some(this) = this.upgrade() {
+        f(&this);
     }
 }
 
@@ -1069,17 +1075,17 @@ mod tests {
         // Closing right after typing saves at once.
         app.new_note();
         app.editor.type_text("Trip <plan> & *more*\nSome ");
-        app.editor.toggle_format(Format::Bold);
+        app.editor.toggle_format(Attr::Bold);
         app.editor.type_text("bold");
-        app.editor.toggle_format(Format::Bold);
+        app.editor.toggle_format(Attr::Bold);
         app.editor.type_text(", ");
-        app.editor.toggle_format(Format::Italic);
+        app.editor.toggle_format(Attr::Italic);
         app.editor.type_text("italic");
-        app.editor.toggle_format(Format::Italic);
+        app.editor.toggle_format(Attr::Italic);
         app.editor.type_text(" and ");
-        app.editor.toggle_format(Format::Underline);
+        app.editor.toggle_format(Attr::Underline);
         app.editor.type_text("underlined");
-        app.editor.toggle_format(Format::Underline);
+        app.editor.toggle_format(Attr::Underline);
         app.editor.type_text(" text.\n- a bullet\nanother\n\n1. first\nsecond\n\n[] todo\n");
         app.editor.type_text("finished");
         app.editor.toggle_check_at_cursor();
@@ -1128,8 +1134,8 @@ mod tests {
         wait(1500);
         assert_eq!(app.editor.view.repaints(), painted);
         app.editor.go_to_line(1);
-        app.editor.toggle_format(Format::Bold);
-        app.editor.toggle_format(Format::Bold);
+        app.editor.toggle_format(Attr::Bold);
+        app.editor.toggle_format(Attr::Bold);
         wait(100);
         assert_eq!(app.editor.view.repaints(), painted);
         app.editor.check(6);

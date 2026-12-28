@@ -1,13 +1,15 @@
 //! The note editor: a GtkTextView whose tags and line prefixes mirror markdown.
 //!
 //! What a line is (bullet, checkbox, ...) is decided by its visible prefix, so
-//! the buffer is the only state. `normalize` runs after every user action and
+//! the buffer holds the state, together with a tag on the prefix of nested items.
+//! `normalize` runs after every user action and
 //! repairs whatever the edit left behind: list continuation, numbering, tags.
 
-use crate::markdown::{self, Header, Kind, Line, Sources, Span, Style};
+use crate::markdown::{self, Attr, Header, Kind, Line, Sources, Span, Style};
 use crate::settings::DEFAULT_ZOOM;
 use crate::store::{self, Store};
 use crate::view::NoteView;
+use crate::with;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, graphene, pango};
 use std::borrow::Borrow;
@@ -17,7 +19,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -87,13 +89,6 @@ impl fmt::Display for SaveError {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Format {
-    Bold,
-    Italic,
-    Underline,
-}
-
-#[derive(Clone, Copy, PartialEq)]
 pub enum List {
     Check,
     Bullet,
@@ -159,7 +154,7 @@ pub struct Editor {
     clamp: adw::ClampScrollable,
     buffer: gtk::TextBuffer,
     tags: Tags,
-    format_buttons: Vec<(Format, gtk::ToggleButton)>,
+    format_buttons: Vec<(Attr, gtk::ToggleButton)>,
     list_buttons: Vec<(List, gtk::ToggleButton)>,
     link_button: gtk::ToggleButton,
     link_dialog: RefCell<Option<LinkDialog>>,
@@ -216,8 +211,8 @@ pub struct Editor {
 
     /// Style that the next typed character gets.
     style: Cell<Style>,
-    /// Text of the insertion in progress or just finished.
     inserting: Cell<bool>,
+    /// The text just inserted.
     inserted: RefCell<String>,
     /// Prefix text that the insertion in progress pushes out of place.
     displaced: RefCell<String>,
@@ -416,20 +411,22 @@ impl Editor {
 
         let toolbar = gtk::Box::builder().halign(gtk::Align::Center).build();
         toolbar.add_css_class("toolbar");
-        let button = |icon: &str, tooltip: &str| {
-            let button = gtk::ToggleButton::builder()
-                .icon_name(icon)
-                .tooltip_text(tooltip)
-                .focus_on_click(false)
-                .build();
+        let add = |button: &gtk::Button, icon: &str, tooltip: &str| {
+            button.set_icon_name(icon);
+            button.set_tooltip_text(Some(tooltip));
+            button.set_focus_on_click(false);
             button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
-            toolbar.append(&button);
+            toolbar.append(button);
+        };
+        let button = |icon: &str, tooltip: &str| {
+            let button = gtk::ToggleButton::new();
+            add(button.upcast_ref(), icon, tooltip);
             button
         };
         let format_buttons = vec![
-            (Format::Bold, button("format-text-bold-symbolic", "Bold (Ctrl+B)")),
-            (Format::Italic, button("format-text-italic-symbolic", "Italic (Ctrl+I)")),
-            (Format::Underline, button("format-text-underline-symbolic", "Underline (Ctrl+U)")),
+            (Attr::Bold, button("format-text-bold-symbolic", "Bold (Ctrl+B)")),
+            (Attr::Italic, button("format-text-italic-symbolic", "Italic (Ctrl+I)")),
+            (Attr::Underline, button("format-text-underline-symbolic", "Underline (Ctrl+U)")),
         ];
         let link_button = button("notebook-link-symbolic", "Link (Ctrl+K)");
         toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
@@ -444,32 +441,12 @@ impl Editor {
             ("zoom-out-symbolic", "Zoom Out (Ctrl+−)", "win.zoom-out"),
             ("zoom-in-symbolic", "Zoom In (Ctrl++)", "win.zoom-in"),
         ] {
-            let button = gtk::Button::builder()
-                .icon_name(icon)
-                .tooltip_text(tooltip)
-                .focus_on_click(false)
-                .action_name(action)
-                .build();
-            button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
-            toolbar.append(&button);
+            let button = gtk::Button::builder().action_name(action).build();
+            add(&button, icon, tooltip);
         }
-
-        let wide = gtk::ToggleButton::builder()
-            .icon_name("format-justify-fill-symbolic")
-            .tooltip_text("Full Width")
-            .focus_on_click(false)
-            .action_name("win.wide")
-            .build();
-        wide.update_property(&[gtk::accessible::Property::Label("Full Width")]);
-        toolbar.append(&wide);
-        let focus = gtk::ToggleButton::builder()
-            .icon_name("find-location-symbolic")
-            .tooltip_text("Focus Mode (Ctrl+Shift+F)")
-            .focus_on_click(false)
-            .action_name("win.focus-mode")
-            .build();
-        focus.update_property(&[gtk::accessible::Property::Label("Focus Mode")]);
-        toolbar.append(&focus);
+        button("format-justify-fill-symbolic", "Full Width").set_action_name(Some("win.wide"));
+        button("find-location-symbolic", "Focus Mode (Ctrl+Shift+F)")
+            .set_action_name(Some("win.focus-mode"));
 
         let zoom_css = gtk::CssProvider::new();
         gtk::style_context_add_provider_for_display(
@@ -1158,12 +1135,12 @@ impl Editor {
     }
 
     /// Calls `f` whenever the user starts or stops editing the title.
-    pub fn connect_renaming(&self, f: impl Fn(bool) + 'static) {
-        self.title_stack.connect_visible_child_name_notify(move |stack| f(is_renaming(stack)));
+    pub fn connect_renaming(&self, f: impl Fn() + 'static) {
+        self.title_stack.connect_visible_child_name_notify(move |_| f());
     }
 
     pub fn is_renaming(&self) -> bool {
-        is_renaming(&self.title_stack)
+        self.title_stack.visible_child_name().is_some_and(|name| name == "rename")
     }
 
     fn start_rename(&self) {
@@ -1174,7 +1151,7 @@ impl Editor {
     }
 
     fn rename(self: &Rc<Self>) {
-        if is_renaming(&self.title_stack) {
+        if self.is_renaming() {
             self.finish_rename(true);
             self.autosave();
             self.check_disk();
@@ -1189,7 +1166,7 @@ impl Editor {
     /// Goes back to showing the title, after changing it to what was entered
     /// if `keep` is set.
     fn finish_rename(&self, keep: bool) {
-        if !is_renaming(&self.title_stack) {
+        if !self.is_renaming() {
             return;
         }
         self.title_stack.set_visible_child_name("title");
@@ -1666,26 +1643,19 @@ impl Editor {
     }
 
     fn check_disk_soon(self: &Rc<Self>) {
-        let this = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(SETTLE_DELAY, move || {
-            with(&this, |e| {
-                e.settle_timer.take();
-                // A note that was left is loaded again when it is next opened.
-                if e.view.is_mapped() {
-                    e.check_disk();
-                }
-            });
+        self.run_later(|e| &e.settle_timer, SETTLE_DELAY, |e| {
+            // A note that was left is loaded again when it is next opened.
+            if e.view.is_mapped() {
+                e.check_disk();
+            }
         });
-        if let Some(old) = self.settle_timer.replace(Some(timer)) {
-            old.remove();
-        }
     }
 
     /// Loads the file if another program changed it, or asks what to do if
     /// there are unsaved changes here too.
     pub fn check_disk(self: &Rc<Self>) {
         // Checked again once the new title is in.
-        if is_renaming(&self.title_stack) {
+        if self.is_renaming() {
             return;
         }
         let Some(path) = self.path.borrow().clone() else { return };
@@ -1766,9 +1736,7 @@ impl Editor {
 
     /// Settles a conflict. The version not chosen goes to the trash.
     pub fn resolve(self: &Rc<Self>, keep_mine: bool) -> Result<(), SaveError> {
-        self.finish_rename(true);
-        self.cancel_title_timer();
-        self.fix_title();
+        self.settle_title();
         let Some(path) = self.path.borrow().clone() else { return self.write() };
         let Some(found) = store::load_if_exists(&path)? else {
             // Deleted by now, so there is no choice left to make.
@@ -1796,11 +1764,16 @@ impl Editor {
 
     // ---- Saving ----
 
-    /// Settles the title and writes the note if it changed.
-    pub fn save(self: &Rc<Self>) -> Result<(), SaveError> {
+    /// Uses the title as entered so far, or as it follows from the text.
+    fn settle_title(&self) {
         self.finish_rename(true);
         self.cancel_title_timer();
         self.fix_title();
+    }
+
+    /// Settles the title and writes the note if it changed.
+    pub fn save(self: &Rc<Self>) -> Result<(), SaveError> {
+        self.settle_title();
         self.write()
     }
 
@@ -1857,11 +1830,6 @@ impl Editor {
         }
     }
 
-    /// Forgets unsaved changes; used when the user chooses to discard them.
-    pub fn discard(self: &Rc<Self>) {
-        self.open_new();
-    }
-
     fn cancel_title_timer(&self) {
         if let Some(timer) = self.title_timer.take() {
             timer.remove();
@@ -1878,30 +1846,34 @@ impl Editor {
     fn schedule_save(self: &Rc<Self>) {
         let since = self.unsaved_since.get().unwrap_or_else(Instant::now);
         self.unsaved_since.set(Some(since));
-        if let Some(timer) = self.save_timer.take() {
-            timer.remove();
-        }
         let delay = SAVE_DELAY.min(MAX_SAVE_DELAY.saturating_sub(since.elapsed()));
-        let this = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(delay, move || {
-            with(&this, |e| {
-                e.save_timer.take();
-                e.autosave();
-            });
-        });
-        self.save_timer.replace(Some(timer));
+        self.run_later(|e| &e.save_timer, delay, Self::autosave);
 
         self.cancel_title_timer();
         if self.auto_title.get() {
-            let this = Rc::downgrade(self);
-            let timer = glib::timeout_add_local_once(TITLE_DELAY, move || {
-                with(&this, |e| {
-                    e.title_timer.take();
-                    e.fix_title();
-                    e.autosave();
-                });
+            self.run_later(|e| &e.title_timer, TITLE_DELAY, |e| {
+                e.fix_title();
+                e.autosave();
             });
-            self.title_timer.replace(Some(timer));
+        }
+    }
+
+    /// Calls `run` after a delay, instead of what this timer was to do before.
+    fn run_later(
+        self: &Rc<Self>,
+        timer: fn(&Self) -> &RefCell<Option<glib::SourceId>>,
+        delay: Duration,
+        run: fn(&Rc<Self>),
+    ) {
+        let this = Rc::downgrade(self);
+        let new = glib::timeout_add_local_once(delay, move || {
+            with(&this, |e| {
+                timer(e).take();
+                run(e);
+            });
+        });
+        if let Some(old) = timer(self).replace(Some(new)) {
+            old.remove();
         }
     }
 
@@ -2139,11 +2111,7 @@ impl Editor {
     fn sync_buttons(&self) {
         let style = self.selection_style().unwrap_or(self.style.get());
         for (format, button) in &self.format_buttons {
-            button.set_active(match format {
-                Format::Bold => style.bold,
-                Format::Italic => style.italic,
-                Format::Underline => style.underline,
-            });
+            button.set_active(style.get(*format));
         }
         let kind = self.items()[self.cursor().line() as usize].kind;
         for (list, button) in &self.list_buttons {
@@ -2418,15 +2386,15 @@ impl Editor {
         Some(all.unwrap_or_default())
     }
 
-    pub fn toggle_format(self: &Rc<Self>, format: Format) {
+    pub fn toggle_format(self: &Rc<Self>, format: Attr) {
         let mut style = self.selection_style().unwrap_or(self.style.get());
-        let (field, tag) = match format {
-            Format::Bold => (&mut style.bold, &self.tags.bold),
-            Format::Italic => (&mut style.italic, &self.tags.italic),
-            Format::Underline => (&mut style.underline, &self.tags.underline),
+        let tag = match format {
+            Attr::Bold => &self.tags.bold,
+            Attr::Italic => &self.tags.italic,
+            Attr::Underline => &self.tags.underline,
         };
-        *field = !*field;
-        let on = *field;
+        let on = !style.get(format);
+        style.set(format, on);
         if let Some((start, end)) = self.buffer.selection_bounds() {
             self.edit(|| self.set_tag(tag, &start, &end, on));
         }
@@ -2518,7 +2486,7 @@ impl Editor {
     fn toggle_check(self: &Rc<Self>, line: i32) {
         let Kind::Check(done) = self.items()[line as usize].kind else { return };
         self.edit(|| {
-            // Insert before deleting, so that a cursor on this line stays put.
+            // Deleting moves a cursor next to the box, so put it back after.
             let mut start = mark_of(&self.line_start(line));
             let cursor = self.cursor().offset();
             let mut end = start;
@@ -2604,10 +2572,6 @@ pub fn mark_of(start: &gtk::TextIter) -> gtk::TextIter {
     at
 }
 
-fn is_renaming(stack: &gtk::Stack) -> bool {
-    stack.visible_child_name().is_some_and(|name| name == "rename")
-}
-
 impl List {
     fn matches(self, kind: Kind) -> bool {
         matches!(
@@ -2649,12 +2613,6 @@ fn share_lines(previous: &[Rc<Line>], lines: Vec<Line>) -> Vec<Rc<Line>> {
 
 fn number(line: &Line) -> Option<u32> {
     if let Kind::Number(n) = line.kind { Some(n) } else { None }
-}
-
-fn with(editor: &Weak<Editor>, f: impl FnOnce(&Rc<Editor>)) {
-    if let Some(editor) = editor.upgrade() {
-        f(&editor);
-    }
 }
 
 #[cfg(test)]
@@ -2982,9 +2940,9 @@ pub mod tests {
         // Inline styles, style toggled while typing.
         reset("");
         e.type_text("Hi\nab");
-        e.toggle_format(Format::Bold);
+        e.toggle_format(Attr::Bold);
         e.type_text("cd");
-        e.toggle_format(Format::Bold);
+        e.toggle_format(Attr::Bold);
         e.type_text("ef");
         assert_eq!(e.markdown(), "# Hi\n\nHi\nab**cd**ef\n");
 
@@ -3173,7 +3131,7 @@ pub mod tests {
         // Undo and redo keep formatting.
         reset("T\nword\n");
         e.select(2, 6);
-        e.toggle_format(Format::Italic);
+        e.toggle_format(Attr::Italic);
         assert_eq!(e.markdown(), "T\n*word*\n");
         e.buffer.place_cursor(&e.buffer.end_iter());
         e.type_text("s");

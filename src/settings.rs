@@ -50,9 +50,7 @@ impl Settings {
     }
 
     pub fn set_zoom(&self, zoom: i32) -> io::Result<()> {
-        let keys = self.read();
-        keys.set_integer("editor", "zoom", zoom);
-        store::save(&self.file, &keys.to_data())
+        self.update(|keys| keys.set_integer("editor", "zoom", zoom))
     }
 
     /// Whether text uses the full width of the window.
@@ -61,9 +59,7 @@ impl Settings {
     }
 
     pub fn set_wide(&self, wide: bool) -> io::Result<()> {
-        let keys = self.read();
-        keys.set_boolean("editor", "wide", wide);
-        store::save(&self.file, &keys.to_data())
+        self.update(|keys| keys.set_boolean("editor", "wide", wide))
     }
 
     /// Whether all lines but the current one are gray.
@@ -72,9 +68,7 @@ impl Settings {
     }
 
     pub fn set_focus_mode(&self, on: bool) -> io::Result<()> {
-        let keys = self.read();
-        keys.set_boolean("editor", "focus-mode", on);
-        store::save(&self.file, &keys.to_data())
+        self.update(|keys| keys.set_boolean("editor", "focus-mode", on))
     }
 
     pub fn session(&self) -> Session {
@@ -97,17 +91,24 @@ impl Settings {
         if self.session() == *session {
             return Ok(());
         }
+        self.update(|keys| {
+            keys.set_integer("window", "width", session.width);
+            keys.set_integer("window", "height", session.height);
+            keys.set_boolean("window", "maximized", session.maximized);
+            keys.set_integer("window", "cursor", session.cursor);
+            keys.set_integer("window", "top", session.top);
+            match &session.note {
+                Some(note) => keys.set_string("window", "note", note),
+                // Fails if there was none before.
+                None => drop(keys.remove_key("window", "note")),
+            }
+        })
+    }
+
+    /// Changes some of the stored settings.
+    fn update(&self, change: impl FnOnce(&glib::KeyFile)) -> io::Result<()> {
         let keys = self.read();
-        keys.set_integer("window", "width", session.width);
-        keys.set_integer("window", "height", session.height);
-        keys.set_boolean("window", "maximized", session.maximized);
-        keys.set_integer("window", "cursor", session.cursor);
-        keys.set_integer("window", "top", session.top);
-        match &session.note {
-            Some(note) => keys.set_string("window", "note", note),
-            // Fails if there was none before.
-            None => drop(keys.remove_key("window", "note")),
-        }
+        change(&keys);
         store::save(&self.file, &keys.to_data())
     }
 
