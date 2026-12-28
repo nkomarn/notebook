@@ -670,6 +670,8 @@ mod tests {
         // The context menu, on links and elsewhere.
         assert_eq!(e.menu(1, None), ["Insert _Link…"]);
         let all = ["_Open Link", "Copy _Link", "_Edit Link…", "_Remove Link"];
+        // Messages wait for earlier ones.
+        dismiss(app);
         assert_eq!(e.menu(6, Some("link.copy")), all);
         let copied = Rc::new(RefCell::new(None));
         let found = copied.clone();
