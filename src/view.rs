@@ -162,6 +162,9 @@ impl NoteView {
             };
             while at < next {
                 let area = self.iter_location(&at);
+                if area.y() > bottom {
+                    break;
+                }
                 // Not under the space where a line is wrapped.
                 let mut after = at;
                 after.forward_char();
@@ -180,7 +183,7 @@ impl NoteView {
                 at = after;
             }
             add(row);
-            if !more {
+            if !more || at < next {
                 break;
             }
         }
@@ -248,7 +251,8 @@ impl NoteView {
             return None;
         }
         let x = self.iter_location(at).x() as f32;
-        // The character itself is shrunk, so center on the space after it.
+        // The character itself can be from another font, so center on the space
+        // after it.
         let mut after = *at;
         after.forward_char();
         let text = self.iter_location(&after);
@@ -270,9 +274,14 @@ impl NoteView {
             if let Some(area) = self.check_area(&at) {
                 let mut faint = self.imp().faint.get().into_iter().flatten();
                 let opacity = faint.find(|(tag, _)| at.has_tag(tag)).map_or(1.0, |(_, o)| *o);
-                snapshot.push_opacity(opacity);
+                // Takes an extra surface, so only where needed.
+                if opacity < 1.0 {
+                    snapshot.push_opacity(opacity);
+                }
                 self.draw_check(snapshot, &area, crate::editor::mark_of(&at).char() == '☑');
-                snapshot.pop();
+                if opacity < 1.0 {
+                    snapshot.pop();
+                }
             }
             if !at.forward_line() || self.line_yrange(&at).0 > visible.y() + visible.height() {
                 break;

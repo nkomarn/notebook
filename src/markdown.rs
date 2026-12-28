@@ -131,7 +131,7 @@ pub fn parse(source: &str) -> (Vec<Line>, Sources) {
 
 pub fn serialize(lines: &[impl Borrow<Line>], sources: &Sources) -> String {
     let texts: Vec<String> = lines.iter().map(|line| line.borrow().text()).collect();
-    let fenced = fences(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let fenced = fences(&texts);
     let mut out = String::new();
     let mut nesting = Nesting::default();
     for (i, line) in lines.iter().map(Borrow::borrow).enumerate() {
@@ -240,10 +240,11 @@ pub fn from_letters(text: &str) -> Option<u32> {
 }
 
 /// Marks lines that belong to a closed ``` or ~~~ code block, fences included.
-pub fn fences(lines: &[&str]) -> Vec<bool> {
+pub fn fences(lines: &[impl AsRef<str>]) -> Vec<bool> {
     let mut marks = vec![false; lines.len()];
     let mut open: Option<(usize, char, usize)> = None;
     for (i, line) in lines.iter().enumerate() {
+        let line = line.as_ref();
         let text = line.trim_start_matches(' ');
         if line.len() - text.len() > 3 {
             continue;

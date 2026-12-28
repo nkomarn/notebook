@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[derive(PartialEq)]
 pub struct Note {
     pub path: PathBuf,
     pub title: String,

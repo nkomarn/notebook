@@ -14,7 +14,8 @@ pub struct NoteList {
     pub rows: gtk::ListBox,
     stack: gtk::Stack,
     store: Store,
-    notes: RefCell<Vec<Rc<Note>>>,
+    /// The notes in the list, with their dates as shown.
+    notes: RefCell<Vec<(Rc<Note>, String)>>,
     on_open: Box<dyn Fn(&Note)>,
     on_delete: Box<dyn Fn(&Note)>,
     on_error: Box<dyn Fn(&str)>,
@@ -93,7 +94,7 @@ impl NoteList {
         list.rows.connect_row_activated(move |_, row| {
             let Some(list) = this.upgrade() else { return };
             let note = list.notes.borrow().get(row.index() as usize).cloned();
-            if let Some(note) = note {
+            if let Some((note, _)) = note {
                 (list.on_open)(&note);
             }
         });
@@ -113,17 +114,24 @@ impl NoteList {
             Ok(notes) => notes,
             Err(e) => return (self.on_error)(&format!("Couldn’t read notes: {e}")),
         };
-        let notes: Vec<Rc<Note>> = notes.into_iter().map(Rc::new).collect();
-        self.rows.remove_all();
         let twelve_hour = uses_twelve_hour_clock();
-        for note in &notes {
-            self.rows.append(&self.row(note, twelve_hour));
-        }
+        let dated = |note: Note| {
+            let date = date(note.modified, twelve_hour);
+            (Rc::new(note), date)
+        };
+        let notes: Vec<_> = notes.into_iter().map(dated).collect();
         self.stack.set_visible_child_name(if notes.is_empty() { "empty" } else { "notes" });
+        if *self.notes.borrow() == notes {
+            return;
+        }
+        self.rows.remove_all();
+        for (note, date) in &notes {
+            self.rows.append(&self.row(note, date));
+        }
         self.notes.replace(notes);
     }
 
-    fn row(self: &Rc<Self>, note: &Rc<Note>, twelve_hour: bool) -> adw::ActionRow {
+    fn row(self: &Rc<Self>, note: &Rc<Note>, date: &str) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
             .use_markup(false)
             .title_lines(1)
@@ -133,7 +141,7 @@ impl NoteList {
         // Only after markup is off, or titles with "&" would be misread.
         row.set_title(&note.title);
         row.set_subtitle(&note.preview);
-        let date = gtk::Label::new(Some(&date(note.modified, twelve_hour)));
+        let date = gtk::Label::new(Some(date));
         date.add_css_class("dimmed");
         date.add_css_class("caption");
         row.add_suffix(&date);

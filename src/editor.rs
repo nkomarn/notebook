@@ -223,6 +223,7 @@ pub struct Editor {
     displaced: RefCell<String>,
     /// Prefix characters to remove once the deletion in progress is done.
     joining: Cell<i32>,
+    items: RefCell<Option<Rc<[Item]>>>,
     /// Whether there were nested items after the last edit.
     nested: Cell<bool>,
     /// Numbers that lists may start with, other than 1.
@@ -290,13 +291,17 @@ struct Item {
     exact: bool,
     /// Whether nothing below can be nested in an item above.
     ends_list: bool,
+    /// Whether it is part of a code block, which has no formatting.
+    fenced: bool,
 }
 
-const PLAIN: Item = Item { kind: Kind::Plain, level: 0, skip: 0, exact: true, ends_list: false };
+const PLAIN: Item =
+    Item { kind: Kind::Plain, level: 0, skip: 0, exact: true, ends_list: false, fenced: false };
 
 /// What a line is that starts with this text, if it is not nested.
 fn classify(text: &str) -> Item {
-    for kind in [Kind::Bullet, Kind::Check(false), Kind::Check(true)] {
+    let marks = [('•', Kind::Bullet), ('☐', Kind::Check(false)), ('☑', Kind::Check(true))];
+    for (_, kind) in marks.into_iter().filter(|(mark, _)| text.starts_with(*mark)) {
         if text.starts_with(&prefix(kind, 0)) {
             return Item { kind, skip: 2, ..PLAIN };
         }
@@ -333,7 +338,7 @@ fn read_prefix(text: &str) -> Option<Item> {
         }
     };
     let exact = prefix(kind, level) == text;
-    Some(Item { kind, level, skip: text.chars().count() as i32, exact, ends_list: false })
+    Some(Item { kind, level, skip: text.chars().count() as i32, exact, ..PLAIN })
 }
 
 impl Editor {
@@ -578,6 +583,7 @@ impl Editor {
             inserted: RefCell::default(),
             displaced: RefCell::default(),
             joining: Cell::default(),
+            items: RefCell::default(),
             nested: Cell::default(),
             starts: RefCell::default(),
             busy: Cell::default(),
@@ -638,6 +644,8 @@ impl Editor {
                 if !e.busy.get() {
                     e.joining.set(e.leftover_prefix(start, end));
                 }
+                // The selection changes before `changed` is emitted.
+                e.items.take();
             });
         });
         let this = Rc::downgrade(self);
@@ -660,11 +668,23 @@ impl Editor {
         let this = Rc::downgrade(self);
         self.buffer.connect_changed(move |_| {
             with(&this, |e| {
+                e.items.take();
                 if !e.busy.get() {
                     e.schedule_save();
                 }
             });
         });
+        let this = Rc::downgrade(self);
+        let tagged = move |tag: &gtk::TextTag| {
+            with(&this, |e| {
+                if *tag == e.tags.prefix {
+                    e.items.take();
+                }
+            });
+        };
+        let changed = tagged.clone();
+        self.buffer.connect_apply_tag(move |_, tag, _, _| changed(tag));
+        self.buffer.connect_remove_tag(move |_, tag, _, _| tagged(tag));
         let this = Rc::downgrade(self);
         self.buffer.connect_cursor_position_notify(move |_| {
             with(&this, |e| {
@@ -1089,8 +1109,9 @@ impl Editor {
         let cursor = self.cursor();
         let line = cursor.line();
         let mut start = self.line_start(line);
-        start.forward_chars(self.items()[line as usize].skip);
-        if start >= cursor || self.is_fenced(line) {
+        let item = self.items()[line as usize];
+        start.forward_chars(item.skip);
+        if start >= cursor || item.fenced {
             return;
         }
         let from = start.offset();
@@ -1102,12 +1123,6 @@ impl Editor {
         self.buffer.delete(&mut at(close), &mut self.cursor());
         self.buffer.delete(&mut at(open), &mut at(open + 1));
         self.set_link(&at(open), &at(close - 1), Some(&address));
-    }
-
-    /// Whether a line is part of a code block, which has no formatting.
-    fn is_fenced(&self, line: i32) -> bool {
-        let texts: Vec<String> = (0..self.buffer.line_count()).map(|l| self.line_text(l)).collect();
-        markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>())[line as usize]
     }
 
     // ---- Title ----
@@ -1331,6 +1346,12 @@ impl Editor {
     /// Fades the lines without the cursor or selection to gray, in focus mode,
     /// and all others back.
     fn sync_focus(self: &Rc<Self>) {
+        let mut at = self.buffer.start_iter();
+        let gray = &self.tags.unfocused;
+        let any_gray = at.has_tag(gray) || at.forward_to_tag_toggle(Some(gray));
+        if !self.focus_mode.get() && !self.fading.get() && !any_gray {
+            return;
+        }
         if !self.animated() {
             self.step_focus(FADE_STEPS);
             return;
@@ -1592,7 +1613,7 @@ impl Editor {
         let (lines, sources) = markdown::parse(&body);
         self.sources.replace(sources);
         self.set_lines(&lines, 0);
-        let lines: Vec<_> = self.lines().into_iter().map(Rc::new).collect();
+        let lines = share_lines(&[], self.lines());
         // Compare against our own rendering, so that merely opening a note
         // never rewrites it.
         self.saved.replace(self.file_text(&lines));
@@ -1902,13 +1923,21 @@ impl Editor {
         self.buffer.text(&self.line_start(line), &self.line_end(line), true).into()
     }
 
-    /// What every line is.
-    fn items(&self) -> Vec<Item> {
+    /// What every line is. Kept until the text or a prefix changes, as every key
+    /// press needs it several times.
+    fn items(&self) -> Rc<[Item]> {
+        let items = self.items.borrow().clone().unwrap_or_else(|| self.read_items().into());
+        debug_assert_eq!(*items, *self.read_items(), "outdated");
+        self.items.replace(Some(items.clone()));
+        items
+    }
+
+    fn read_items(&self) -> Vec<Item> {
         let texts: Vec<String> =
             (0..self.buffer.line_count()).map(|line| self.line_text(line)).collect();
-        let fenced = markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        let fenced = markdown::fences(&texts);
         let item = |(line, (text, fenced)): (i32, (&String, bool))| {
-            let plain = Item { ends_list: markdown::ends_list(text), ..PLAIN };
+            let plain = Item { ends_list: markdown::ends_list(text), fenced, ..PLAIN };
             if fenced {
                 return plain;
             }
@@ -1949,18 +1978,20 @@ impl Editor {
 
     fn lines(&self) -> Vec<Line> {
         let mut lines = Vec::new();
-        for (i, Item { kind, level, skip, .. }) in self.items().into_iter().enumerate() {
+        // Looking for one from every line would search most of the note each time.
+        let mut toggle = self.buffer.start_iter();
+        for (i, &Item { kind, level, skip, .. }) in self.items().iter().enumerate() {
             let mut at = self.line_start(i as i32);
             at.forward_chars(skip);
             let end = self.line_end(i as i32);
             let mut spans: Vec<Span> = Vec::new();
             while at < end {
                 let (style, link) = (self.style_at(&at), self.link_at(&at));
-                let mut next = at;
-                next.forward_to_tag_toggle(None::<&gtk::TextTag>);
-                if next > end {
-                    next = end;
+                if toggle <= at {
+                    toggle = at;
+                    toggle.forward_to_tag_toggle(None::<&gtk::TextTag>);
                 }
+                let next = toggle.min(end);
                 let text = self.buffer.text(&at, &next, true);
                 match spans.last_mut() {
                     Some(span) if span.style == style && span.link == link => {
@@ -1970,6 +2001,8 @@ impl Editor {
                 }
                 at = next;
             }
+            // The undo history keeps many of these.
+            spans.shrink_to_fit();
             lines.push(Line { kind, level, spans });
         }
         lines
@@ -2143,7 +2176,7 @@ impl Editor {
         // Most notes have no nested items, and no traces of any.
         let nested = items.iter().any(|item| item.level > 0);
         let nested = self.nested.replace(nested) || nested;
-        for (i, Item { kind, level, skip, .. }) in items.into_iter().enumerate() {
+        for (i, &Item { kind, level, skip, .. }) in items.iter().enumerate() {
             let (start, end) = (self.line_start(i as i32), self.line_end(i as i32));
             // Include the line break, so that empty lines get the right height.
             let mut whole = end;
@@ -2259,7 +2292,7 @@ impl Editor {
                 _ => return,
             },
         };
-        if self.is_fenced(line) {
+        if item.fenced {
             return;
         }
         // One undo brings back the literal text.
@@ -2278,7 +2311,7 @@ impl Editor {
         let mut limit = 0;
         // Items that move up take those nested in them along.
         let mut moved: Option<(u8, u8)> = None;
-        for (line, item) in (0..).zip(self.items()) {
+        for (line, item) in (0..).zip(self.items().iter().copied()) {
             if item.kind == Kind::Plain {
                 previous.clear();
                 if item.ends_list {
@@ -2376,6 +2409,9 @@ impl Editor {
                     italic: shared.italic && style.italic,
                     underline: shared.underline && style.underline,
                 });
+                if all == Some(Style::default()) {
+                    break;
+                }
             }
             at.forward_char();
         }
@@ -2420,7 +2456,7 @@ impl Editor {
         let mut limit = 0;
         // The level of the item whose nested items are moving along.
         let mut parent: Option<u8> = None;
-        for (line, item) in (0..).zip(&items) {
+        for (line, item) in (0..).zip(items.iter()) {
             if item.kind == Kind::Plain {
                 if item.ends_list {
                     (limit, parent) = (0, None);
@@ -2539,6 +2575,12 @@ impl Editor {
         self.go_to(Some(self.position.get() + 1));
     }
 
+    /// Drops all undo steps, which opening a note does anyway.
+    pub fn forget_history(&self) {
+        let current = self.history.borrow_mut().swap_remove(self.position.take());
+        self.history.replace(vec![current]);
+    }
+
     fn go_to(self: &Rc<Self>, position: Option<usize>) {
         let Some(position) = position else { return };
         {
@@ -2587,7 +2629,7 @@ fn share_lines(previous: &[Rc<Line>], lines: Vec<Line>) -> Vec<Rc<Line>> {
         .zip(lines[start..].iter().rev())
         .take_while(|(old, new)| ***old == **new)
         .count();
-    lines
+    let mut lines: Vec<_> = lines
         .into_iter()
         .enumerate()
         .map(|(i, line)| {
@@ -2599,7 +2641,10 @@ fn share_lines(previous: &[Rc<Line>], lines: Vec<Line>) -> Vec<Rc<Line>> {
                 Rc::new(line)
             }
         })
-        .collect()
+        .collect();
+    // It took over the memory of the much larger lines.
+    lines.shrink_to_fit();
+    lines
 }
 
 fn number(line: &Line) -> Option<u32> {
@@ -2754,7 +2799,7 @@ pub mod tests {
 
         /// Only the box itself reacts to clicks, and only on checklist lines.
         pub fn check_clicking(&self) {
-            for (line, Item { kind, .. }) in self.items().into_iter().enumerate() {
+            for (line, &Item { kind, .. }) in self.items().iter().enumerate() {
                 let area = self.view.iter_location(&mark_of(&self.line_start(line as i32)));
                 let (x, y) = self.view.buffer_to_window_coords(
                     gtk::TextWindowType::Widget,
@@ -2822,7 +2867,7 @@ pub mod tests {
 
         /// The cursor is as tall in front of a mark as in the text after it.
         pub fn check_cursors(&self) {
-            for (line, item) in (0..).zip(self.items()) {
+            for (line, item) in (0..).zip(self.items().iter().copied()) {
                 let vertical = |offset: i32| {
                     let mut at = self.line_start(line);
                     at.forward_chars(offset);
@@ -2838,7 +2883,7 @@ pub mod tests {
         /// The text after a checkbox starts where its wrapped lines do.
         pub fn check_gaps(&self) {
             let scale = f64::from(self.zoom()) / 100.0;
-            for (line, Item { kind, skip, .. }) in self.items().into_iter().enumerate() {
+            for (line, &Item { kind, skip, .. }) in self.items().iter().enumerate() {
                 if matches!(kind, Kind::Check(_)) {
                     let at_start = self.line_start(line as i32);
                     let mut at = at_start;
@@ -2856,7 +2901,7 @@ pub mod tests {
 
         /// Checklists start where plain text does, other lists further in.
         pub fn check_indents(&self) {
-            for (line, Item { kind, .. }) in self.items().into_iter().enumerate() {
+            for (line, &Item { kind, .. }) in self.items().iter().enumerate() {
                 let x = self.view.iter_location(&self.line_start(line as i32)).x();
                 match kind {
                     Kind::Bullet | Kind::Number(_) => assert!(x > LIST_INDENT as i32),
@@ -2870,7 +2915,7 @@ pub mod tests {
             let scale = f64::from(self.zoom()) / 100.0;
             let x = |at: &gtk::TextIter| f64::from(self.view.iter_location(at).x());
             let mut root = 0.0;
-            for (line, item) in (0..).zip(self.items()) {
+            for (line, item) in (0..).zip(self.items().iter().copied()) {
                 let start = self.line_start(line);
                 let mark = x(&mark_of(&start));
                 if item.level == 0 {

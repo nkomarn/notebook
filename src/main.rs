@@ -383,6 +383,8 @@ impl App {
                 }),
                 e => self.toast(&format!("Couldn’t save note: {e}")),
             }
+        } else {
+            self.editor.forget_history();
         }
         self.list.refresh();
     }
