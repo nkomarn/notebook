@@ -52,12 +52,9 @@ const UNFOCUSED_CHECK_OPACITY: f64 = 0.4;
 const FADE_STEPS: usize = 10;
 /// In microseconds.
 const FADE_STEP_TIME: i64 = 18_000;
-/// Checkbox characters come from a fallback font that is taller than the text
-/// around them, so they are shrunk, and then spaced out until the text after
-/// them lines up with the checklist indent. Pango drops half the spacing at
-/// the start of a line.
-const CHECK_SCALE: f64 = 0.4;
-const CHECK_SPACING: f64 = 41.0;
+/// Checkbox characters are spaced out until the text after them lines up with
+/// the checklist indent. Pango drops half the spacing at the start of a line.
+const CHECK_SPACING: f64 = 30.0;
 
 /// Why a note was not saved.
 #[derive(Debug)]
@@ -354,7 +351,8 @@ impl Editor {
                 gtk::TextTag::builder()
                     // Invisible. Pango takes an alpha of zero as "not set".
                     .foreground_rgba(&gdk::RGBA::BLACK.with_alpha(0.0001))
-                    .scale(CHECK_SCALE)
+                    // Other fonts could be taller, and the cursor and the line with them.
+                    .fallback(false)
                     .build(),
             ),
         };
@@ -2255,6 +2253,21 @@ pub mod tests {
         pub fn fading(&self) -> bool {
             (0..self.buffer.line_count())
                 .any(|line| (1..FADE_STEPS).contains(&self.shade(&self.line_start(line))))
+        }
+
+        /// The cursor is as tall in front of a mark as in the text after it.
+        pub fn check_cursors(&self) {
+            for (line, item) in (0..).zip(self.items()) {
+                let vertical = |offset: i32| {
+                    let mut at = self.line_start(line);
+                    at.forward_chars(offset);
+                    let area = self.view.cursor_locations(Some(&at)).0;
+                    (area.y(), area.height())
+                };
+                for offset in 0..item.skip {
+                    assert_eq!(vertical(offset), vertical(item.skip), "line {line} at {offset}");
+                }
+            }
         }
 
         /// The text after a checkbox starts where its wrapped lines do.

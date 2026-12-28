@@ -550,6 +550,7 @@ mod tests {
             app.editor.set_zoom(zoom);
             wait(400);
             e.check_nesting();
+            e.check_cursors();
             e.check_gaps();
             if zoom <= 100 {
                 e.check_clicking();

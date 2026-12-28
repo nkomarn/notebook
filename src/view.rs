@@ -67,9 +67,11 @@ mod imp {
     impl TextViewImpl for NoteView {
         fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
             self.parent_snapshot_layer(layer, snapshot.clone());
-            if layer == gtk::TextViewLayer::AboveText {
-                self.obj().draw_checks(&snapshot);
-                self.obj().repaint_text(&snapshot);
+            match layer {
+                // Below the cursor, which would be hidden otherwise.
+                gtk::TextViewLayer::BelowText => self.obj().draw_checks(&snapshot),
+                gtk::TextViewLayer::AboveText => self.obj().repaint_text(&snapshot),
+                _ => {}
             }
         }
     }
