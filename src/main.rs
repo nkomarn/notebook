@@ -55,6 +55,7 @@ fn main() -> glib::ExitCode {
             ("win.bold", &["<Ctrl>b"]),
             ("win.italic", &["<Ctrl>i"]),
             ("win.underline", &["<Ctrl>u"]),
+            ("win.link", &["<Ctrl>k"]),
             ("win.check", &["<Ctrl>Return"]),
             ("win.undo", &["<Ctrl>z"]),
             ("win.redo", &["<Ctrl><Shift>z", "<Ctrl>y"]),
@@ -91,8 +92,8 @@ const LIST_CSS: &str = "
 fn load_css(css: &gtk::CssProvider, style: &adw::StyleManager) {
     let color = match (style.is_high_contrast(), style.is_dark()) {
         (true, _) => "",
-        (false, true) => "color: #deddda;",
-        (false, false) => "color: #3d3d3d;",
+        (false, true) => "color: #c8c7c4;",
+        (false, false) => "color: #505050;",
     };
     // Without a background, the window color shows through in any color scheme.
     css.load_from_string(&format!(
@@ -110,9 +111,17 @@ fn align_text() {
     }
 }
 
+/// Adds the icons that are not part of the system's icon theme.
+fn add_icons() {
+    gio::resources_register_include!("notebook.gresource").expect("made by the build script");
+    let display = gtk::gdk::Display::default().expect("GTK is running");
+    gtk::IconTheme::for_display(&display).add_resource_path("/xyz/kyta/Notebook/icons");
+}
+
 impl App {
     fn new(app: &adw::Application, store: Store, settings: Settings) -> Rc<Self> {
         align_text();
+        add_icons();
         let css = gtk::CssProvider::new();
         let style = adw::StyleManager::default();
         load_css(&css, &style);
@@ -150,7 +159,7 @@ impl App {
                 .default_width(session.width)
                 .default_height(session.height)
                 .maximized(session.maximized)
-                .width_request(420)
+                .width_request(460)
                 .height_request(300)
                 .content(&toasts)
                 .build();
@@ -169,6 +178,7 @@ impl App {
         action("bold", |app| app.edit(|e| e.toggle_format(Format::Bold)));
         action("italic", |app| app.edit(|e| e.toggle_format(Format::Italic)));
         action("underline", |app| app.edit(|e| e.toggle_format(Format::Underline)));
+        action("link", |app| app.edit(|e| e.edit_link()));
         action("check", |app| app.edit(|e| e.toggle_check_at_cursor()));
         action("undo", |app| app.edit(|e| e.undo()));
         action("redo", |app| app.edit(|e| e.redo()));
@@ -203,15 +213,10 @@ impl App {
         });
         this.editor.set_focus_mode(this.settings.focus_mode());
         this.editor.set_wide(this.settings.wide());
-        // The title has its own undo, and no formatting.
         let app = Rc::downgrade(&this);
-        this.editor.connect_renaming(move |renaming| {
-            with(&app, |app| {
-                for name in ["undo", "redo", "bold", "italic", "underline", "check"] {
-                    app.enable(name, !renaming);
-                }
-            });
-        });
+        this.editor.connect_renaming(move |_| with(&app, |app| app.enable_editing()));
+        let app = Rc::downgrade(&this);
+        this.window.connect_visible_dialog_notify(move |_| with(&app, |app| app.enable_editing()));
         this.show_zoom(this.settings.zoom());
 
         let app = Rc::downgrade(&this);
@@ -316,6 +321,14 @@ impl App {
     fn enable(&self, name: &str, enabled: bool) {
         let action = self.window.lookup_action(name).and_downcast::<gio::SimpleAction>();
         action.expect("added with the window").set_enabled(enabled);
+    }
+
+    /// The title and dialogs have their own undo, and no formatting.
+    fn enable_editing(&self) {
+        let elsewhere = self.editor.is_renaming() || self.window.visible_dialog().is_some();
+        for name in ["undo", "redo", "bold", "italic", "underline", "link", "check"] {
+            self.enable(name, !elsewhere);
+        }
     }
 
     fn show_editor(&self) {
@@ -603,6 +616,179 @@ mod tests {
         wait(300);
     }
 
+    /// Making, changing and using links.
+    fn check_links(app: &Rc<App>, dir: &Path) {
+        let e = &app.editor;
+        let path = dir.join("links.md");
+        let open = |text: &str| {
+            fs::write(&path, text).unwrap();
+            e.open(&path).unwrap();
+            app.show_editor();
+            wait(400);
+        };
+        let dialog = |heading: &str, text: &str, address: &str| {
+            wait(300);
+            let expected = (heading.to_string(), text.to_string(), address.to_string());
+            assert_eq!(e.link_dialog(), Some(expected));
+        };
+        let link = |start: i32, end: i32, address: &str| {
+            vec![(start, Some(address.to_string())), (end, None)]
+        };
+        let enabled = |name: &str| app.window.lookup_action(name).unwrap().is_enabled();
+
+        // Files are shown and kept as they are.
+        let text = "# T\n\nsee [the *site*](https://a.b/c_(d)) now\n![i](j) [t](u \"v\")\n";
+        open(text);
+        assert_eq!(e.shown(), "see the site now\n![i](j) [t](u \"v\")");
+        assert_eq!(e.links(), link(4, 12, "https://a.b/c_(d)"));
+        assert_eq!(e.markdown(), text);
+
+        // Selected text gets linked, and stays the same otherwise.
+        open("# T\n\nsome **bold** words\n");
+        e.select(5, 9);
+        WidgetExt::activate_action(&app.window, "win.link", None).unwrap();
+        dialog("Insert Link", "bold", "");
+        assert!(!enabled("undo") && !enabled("bold"));
+        screenshot(app, "link-dialog.png");
+        e.answer_link(None, "example.com", "apply");
+        wait(400);
+        assert!(enabled("undo") && enabled("bold"));
+        assert_eq!(e.markdown(), "# T\n\nsome **[bold](https://example.com)** words\n");
+        // Typing at its end does not extend it, but typing inside does.
+        e.type_text("er");
+        e.select(7, 7);
+        e.type_text("xx");
+        assert_eq!(e.shown(), "some boxxlder words");
+        assert_eq!(e.links(), link(5, 11, "https://example.com"));
+        e.undo();
+        e.undo();
+        e.undo();
+        assert_eq!(e.markdown(), "# T\n\nsome **bold** words\n");
+        e.redo();
+        assert_eq!(e.links(), link(5, 9, "https://example.com"));
+
+        // The context menu, on links and elsewhere.
+        assert_eq!(e.menu(1, None), ["Insert _Link…"]);
+        let all = ["_Open Link", "Copy _Link", "_Edit Link…", "_Remove Link"];
+        assert_eq!(e.menu(6, Some("link.copy")), all);
+        let copied = Rc::new(RefCell::new(None));
+        let found = copied.clone();
+        e.view.clipboard().read_text_async(gio::Cancellable::NONE, move |text| {
+            found.replace(text.unwrap());
+        });
+        wait(300);
+        assert_eq!(copied.borrow().as_deref(), Some("https://example.com"));
+        assert!(says(&app.toasts, "Link copied"));
+        dismiss(app);
+        e.select(0, 0);
+        e.menu(6, Some("link.edit"));
+        dialog("Edit Link", "bold", "https://example.com");
+        e.answer_link(Some("strong"), "a@b.c", "apply");
+        wait(300);
+        assert_eq!(e.markdown(), "# T\n\nsome **[strong](mailto:a@b.c)** words\n");
+        e.menu(6, Some("link.remove"));
+        assert_eq!(e.markdown(), "# T\n\nsome **strong** words\n");
+
+        // Without a selection there is new text, or else the address.
+        open("- one\n- two\n");
+        e.select(6, 6);
+        e.edit_link();
+        dialog("Insert Link", "", "");
+        e.answer_link(None, "x.y", "apply");
+        wait(300);
+        assert_eq!(e.markdown(), "- one\n- [x.y](https://x.y)two\n");
+        // At the cursor, a link is edited as a whole, or removed.
+        e.edit_link();
+        dialog("Edit Link", "x.y", "https://x.y");
+        e.answer_link(None, "https://x.y", "cancel");
+        wait(300);
+        e.edit_link();
+        wait(300);
+        e.answer_link(None, "https://x.y", "remove");
+        wait(300);
+        assert_eq!(e.markdown(), "- one\n- x.ytwo\n");
+
+        // Across lines, without the marks and line breaks.
+        e.select(0, 12);
+        e.edit_link();
+        e.answer_link(None, "/z", "apply");
+        wait(300);
+        assert_eq!(e.markdown(), "- [one](/z)\n- [x.yt](/z)wo\n");
+        // Breaking and joining lines keeps links whole.
+        e.select(3, 3);
+        e.type_text("\n");
+        assert_eq!(e.markdown(), "- [o](/z)\n- [ne](/z)\n- [x.yt](/z)wo\n");
+        e.view.emit_backspace();
+        e.view.emit_backspace();
+        assert_eq!(e.markdown(), "- [one](/z)\n- [x.yt](/z)wo\n");
+
+        // Written out by hand, with undo to get the literal text back.
+        open("a\n");
+        e.select(1, 1);
+        e.type_text(" [b c](d.e)");
+        assert_eq!((e.shown().as_str(), e.markdown().as_str()), ("a b c", "a [b c](d.e)\n"));
+        e.type_text("!");
+        assert_eq!(e.markdown(), "a [b c](d.e)!\n");
+        e.undo();
+        assert_eq!(e.shown(), "a [b c](d.e)");
+        assert_eq!(e.markdown(), "a \\[b c\\](d.e)\n");
+
+        // New text from outside closes the question about the old one.
+        open("old\n");
+        e.select(0, 3);
+        e.edit_link();
+        wait(300);
+        fs::write(&path, "new\n").unwrap();
+        wait(900);
+        assert!(e.link_dialog().is_none() && app.window.visible_dialog().is_none());
+        assert_eq!(e.shown(), "new");
+
+        // Lines are at the same distance from the text everywhere.
+        open("# T\n\na [long link that takes more than one row in a window as wide as this one is](x.y) b\n<u>under</u> 😀 [x](y.z)\n- [x] <u>do</u> [it](x.y)\n");
+        for zoom in [100, 50, 80, 110, 200, 300] {
+            e.set_zoom(zoom);
+            wait(400);
+            let (width, height) = (e.view.width() as f64, e.view.height() as f64);
+            let snapshot = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(&e.view)).snapshot(&snapshot, width, height);
+            let mut letters = Vec::new();
+            baselines(&snapshot.to_node().unwrap(), 0.0, &mut letters);
+            let lines = e.view.underlines();
+            // The long one fits on one row when small.
+            assert!(lines.len() >= if zoom < 100 { 5 } else { 6 }, "{lines:?}");
+            for (area, _) in lines {
+                let (_, y) = e.view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, area.y() as i32);
+                let gap = 3.0 * zoom as f32 / 100.0;
+                let near = letters.iter().any(|letter| (y as f32 - letter - gap).abs() <= 1.0);
+                assert!(near, "{y} for {letters:?} at {zoom}");
+            }
+            if zoom == 100 || zoom == 200 {
+                screenshot(app, &format!("underlines-{zoom}.png"));
+            }
+        }
+        e.set_zoom(100);
+
+        // Pure white on dark, and the opposite on light.
+        open("# Links\n\nplain text, [a link](https://a.b) and *italic*\n- [ ] do [this](c.d)\n- [x] did [that](c.d)\n- see [**bold** link](e.f)\n");
+        let manager = adw::StyleManager::default();
+        assert_eq!(e.link_color(), gtk::gdk::RGBA::WHITE);
+        screenshot(app, "links-dark.png");
+        manager.set_color_scheme(adw::ColorScheme::ForceLight);
+        assert_eq!(e.link_color(), gtk::gdk::RGBA::BLACK);
+        screenshot(app, "links-light.png");
+        manager.set_color_scheme(adw::ColorScheme::ForceDark);
+        e.set_focus_mode(true);
+        screenshot(app, "links-focus.png");
+        e.set_focus_mode(false);
+        app.window.set_default_size(460, 500);
+        screenshot(app, "links-narrow.png");
+        app.window.set_default_size(720, 680);
+        dismiss(app);
+        e.open_new();
+        fs::remove_file(&path).unwrap();
+        wait(300);
+    }
+
     /// Other programs changing the open note.
     fn check_sync(app: &Rc<App>, dir: &Path, trash: &Path) {
         const UPDATED: &str = "Note updated from disk";
@@ -639,7 +825,7 @@ mod tests {
         let column = e.cursor_at().1;
         replace("# New\n\nzero\none\ntwo\n[link](x)\n");
         wait(600);
-        assert_eq!((e.title().as_str(), e.shown().as_str()), ("New", "zero\none\ntwo\n[link](x)"));
+        assert_eq!((e.title().as_str(), e.shown().as_str()), ("New", "zero\none\ntwo\nlink"));
         assert_eq!(e.cursor_at(), (3, column));
         assert!(says(&app.toasts, UPDATED) && !e.in_conflict());
         fs::write(&path, "# New\n\nin place\n").unwrap();
@@ -647,11 +833,11 @@ mod tests {
         assert_eq!(e.shown(), "in place");
         e.undo();
         e.undo();
-        assert_eq!(e.shown(), "one\ntwo\n[link](x)");
+        assert_eq!(e.shown(), "one\ntwo\nlink");
         e.save().unwrap();
         assert_eq!(read(), "# New\n\none\ntwo\n[link](x)\n");
         e.redo();
-        assert_eq!(e.shown(), "zero\none\ntwo\n[link](x)");
+        assert_eq!(e.shown(), "zero\none\ntwo\nlink");
         e.save().unwrap();
 
         // Saving is not mistaken for another program.
@@ -926,8 +1112,8 @@ mod tests {
         screenshot(&app, "editor-dark.png");
         let dark = app.editor.view.color();
         if !manager.is_high_contrast() {
-            assert_eq!(light, gtk::gdk::RGBA::parse("#3d3d3d").unwrap());
-            assert_eq!(dark, gtk::gdk::RGBA::parse("#deddda").unwrap());
+            assert_eq!(light, gtk::gdk::RGBA::parse("#505050").unwrap());
+            assert_eq!(dark, gtk::gdk::RGBA::parse("#c8c7c4").unwrap());
         }
         manager.set_color_scheme(adw::ColorScheme::ForceLight);
 
@@ -1180,6 +1366,7 @@ mod tests {
 
         manager.set_color_scheme(adw::ColorScheme::ForceDark);
         check_nested(&app, &dir);
+        check_links(&app, &dir);
         check_sync(&app, &dir, &data.join("Trash/files"));
 
         // The next start uses the stored settings.

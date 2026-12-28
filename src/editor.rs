@@ -46,6 +46,8 @@ const LEVEL_INDENT: f64 = 32.0;
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 /// From the left edge of a checkbox to its text.
 const CHECK_INDENT: f64 = 32.0;
+/// The tag with the address of a link is named after it, with this in front.
+const LINK_TAG: &str = "link:";
 /// Text of finished items. Readable on both light and dark backgrounds.
 const DONE_COLOR: &str = "#808080";
 /// Text outside the focused lines. See-through, to be faint on any background.
@@ -116,6 +118,12 @@ struct CheckFade {
     unfocused: gtk::TextTag,
 }
 
+struct LinkDialog {
+    dialog: adw::AlertDialog,
+    text: adw::EntryRow,
+    address: adw::EntryRow,
+}
+
 struct Checking {
     /// At the start of the line.
     mark: gtk::TextMark,
@@ -127,6 +135,8 @@ struct Tags {
     bold: gtk::TextTag,
     italic: gtk::TextTag,
     underline: gtk::TextTag,
+    /// On all links, for their look. Each has another tag for its address.
+    link: gtk::TextTag,
     list: gtk::TextTag,
     checklist: gtk::TextTag,
     /// For nested items, by level: checkboxes, and other marks.
@@ -149,6 +159,10 @@ pub struct Editor {
     tags: Tags,
     format_buttons: Vec<(Format, gtk::ToggleButton)>,
     list_buttons: Vec<(List, gtk::ToggleButton)>,
+    link_button: gtk::ToggleButton,
+    link_dialog: RefCell<Option<LinkDialog>>,
+    /// Where the link is that the context menu is about.
+    menu_link: Cell<Option<i32>>,
     on_message: Box<dyn Fn(&str)>,
     /// Whether to gray out all lines but the current one.
     focus_mode: Cell<bool>,
@@ -327,6 +341,13 @@ impl Editor {
             buffer.tag_table().add(&tag);
             tag
         };
+        // The view draws the lines, as Pango can't move them. Pango's own are kept
+        // for screen readers, but invisible: an alpha of zero means "not set".
+        let underlined = || {
+            gtk::TextTag::builder()
+                .underline(pango::Underline::Single)
+                .underline_rgba(&gdk::RGBA::BLACK.with_alpha(0.0001))
+        };
         let tags = Tags {
             list: tag(gtk::TextTag::builder().build()),
             // Overrides `list`, so that boxes line up with plain text.
@@ -338,7 +359,8 @@ impl Editor {
             prefix: tag(gtk::TextTag::builder().build()),
             bold: tag(gtk::TextTag::builder().weight(700).build()),
             italic: tag(gtk::TextTag::builder().style(pango::Style::Italic).build()),
-            underline: tag(gtk::TextTag::builder().underline(pango::Underline::Single).build()),
+            underline: tag(underlined().build()),
+            link: tag(underlined().style(pango::Style::Italic).build()),
             done: tag(gtk::TextTag::builder().strikethrough(true).foreground(DONE_COLOR).build()),
             // After the other colors and before `check`, as later tags win.
             check_fades: (1..FADE_STEPS)
@@ -369,6 +391,7 @@ impl Editor {
             faint.extend([(fade.plain.clone(), opacity), (fade.done.clone(), opacity)]);
         }
         let view = NoteView::new(&buffer, &tags.check, faint);
+        view.set_underlined(vec![tags.link.clone(), tags.underline.clone()]);
         view.set_monospace(true);
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_top_margin(18);
@@ -398,6 +421,7 @@ impl Editor {
             (Format::Italic, button("format-text-italic-symbolic", "Italic (Ctrl+I)")),
             (Format::Underline, button("format-text-underline-symbolic", "Underline (Ctrl+U)")),
         ];
+        let link_button = button("notebook-link-symbolic", "Link (Ctrl+K)");
         toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         let list_buttons = vec![
             (List::Check, button("checkbox-checked-symbolic", "Checklist")),
@@ -508,6 +532,9 @@ impl Editor {
             tags,
             format_buttons,
             list_buttons,
+            link_button,
+            link_dialog: RefCell::default(),
+            menu_link: Cell::default(),
             on_message: Box::new(on_message),
             focus_mode: Cell::default(),
             fading: Cell::default(),
@@ -558,6 +585,7 @@ impl Editor {
 
     fn connect(self: &Rc<Self>) {
         self.connect_title();
+        self.connect_links();
         for (button, keep_mine) in [(&self.keep_button, true), (&self.disk_button, false)] {
             let this = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -693,6 +721,14 @@ impl Editor {
         let this = Rc::downgrade(self);
         click.connect_pressed(move |gesture, _, x, y| {
             with(&this, |e| {
+                let control = gdk::ModifierType::CONTROL_MASK;
+                if gesture.current_event_state().contains(control)
+                    && let Some(address) = e.link_under(x, y).and_then(|at| e.link_at(&at))
+                {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    e.open_link(&address);
+                    return;
+                }
                 if let Some(line) = e.checkbox_at(x, y) {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     e.toggle_check(line);
@@ -719,13 +755,351 @@ impl Editor {
         let this = Rc::downgrade(self);
         motion.connect_motion(move |_, x, y| {
             with(&this, |e| {
-                let name = if e.checkbox_at(x, y).is_some() { "pointer" } else { "text" };
+                let name = e.cursor_name(x, y);
                 if e.view.cursor().and_then(|c| c.name()).as_deref() != Some(name) {
                     e.view.set_cursor(gdk::Cursor::from_name(name, None).as_ref());
                 }
             });
         });
         self.view.add_controller(motion);
+    }
+
+    // ---- Links ----
+
+    fn connect_links(self: &Rc<Self>) {
+        let style = adw::StyleManager::default();
+        let this = Rc::downgrade(self);
+        let color = move |style: &adw::StyleManager| {
+            // Stands out from the text, which is a little softer.
+            let color = if style.is_dark() { gdk::RGBA::WHITE } else { gdk::RGBA::BLACK };
+            with(&this, |e| e.tags.link.set_foreground_rgba(Some(&color)));
+        };
+        color(&style);
+        style.connect_dark_notify(color);
+
+        let this = Rc::downgrade(self);
+        self.link_button.connect_clicked(move |_| {
+            with(&this, |e| {
+                e.edit_link();
+                // Clicking has toggled it.
+                e.sync_buttons();
+            });
+        });
+
+        let actions = gio::SimpleActionGroup::new();
+        let action = |name: &str, run: fn(&Rc<Self>, gtk::TextIter)| {
+            let action = gio::SimpleAction::new(name, None);
+            let this = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                with(&this, |e| {
+                    if let Some(at) = e.menu_link.get() {
+                        run(e, e.buffer.iter_at_offset(at));
+                    }
+                });
+            });
+            actions.add_action(&action);
+        };
+        action("open", |e, at| {
+            if let Some(address) = e.link_at(&at) {
+                e.open_link(&address);
+            }
+        });
+        action("copy", |e, at| {
+            if let Some(address) = e.link_at(&at) {
+                e.view.clipboard().set_text(&address);
+                (e.on_message)("Link copied");
+            }
+        });
+        action("edit", |e, at| {
+            let (start, end) = e.link_range(at);
+            e.show_link_dialog(start, end);
+        });
+        action("remove", |e, at| {
+            let (start, end) = e.link_range(at);
+            e.edit(|| e.set_link(&start, &end, None));
+        });
+        self.view.insert_action_group("link", Some(&actions));
+
+        // GTK shows the menu right after this.
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        click.connect_pressed(move |_, _, x, y| {
+            with(&this, |e| e.prepare_menu(e.link_under(x, y)));
+        });
+        self.view.add_controller(click);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if matches!(key, gdk::Key::Menu | gdk::Key::F10) {
+                with(&this, |e| e.prepare_menu(e.link_at_cursor()));
+            }
+            glib::Propagation::Proceed
+        });
+        self.view.add_controller(keys);
+        self.prepare_menu(None);
+
+        self.view.set_has_tooltip(true);
+        let this = Rc::downgrade(self);
+        self.view.connect_query_tooltip(move |_, x, y, _, tooltip| {
+            let address = this.upgrade().and_then(|e| e.link_at(&e.link_under(x.into(), y.into())?));
+            if let Some(address) = &address {
+                tooltip.set_text(Some(&format!("{address}\nCtrl+click to open")));
+            }
+            address.is_some()
+        });
+    }
+
+    /// Adds what can be done with this link to the context menu, or an item to
+    /// make one.
+    fn prepare_menu(&self, link: Option<gtk::TextIter>) {
+        self.menu_link.set(link.map(|at| at.offset()));
+        let menu = gio::Menu::new();
+        if link.is_some() {
+            menu.append(Some("_Open Link"), Some("link.open"));
+            menu.append(Some("Copy _Link"), Some("link.copy"));
+            menu.append(Some("_Edit Link…"), Some("link.edit"));
+            menu.append(Some("_Remove Link"), Some("link.remove"));
+        } else {
+            menu.append(Some("Insert _Link…"), Some("win.link"));
+        }
+        // In a section, to be set apart from the other items.
+        let section = gio::Menu::new();
+        section.append_section(None, &menu);
+        self.view.set_extra_menu(Some(&section));
+    }
+
+    /// The address that the character here links to.
+    fn link_at(&self, at: &gtk::TextIter) -> Option<Rc<str>> {
+        if !at.has_tag(&self.tags.link) {
+            return None;
+        }
+        at.tags().iter().rev().find_map(|tag| Some(tag.name()?.strip_prefix(LINK_TAG)?.into()))
+    }
+
+    /// The linked character at these widget coordinates.
+    fn link_under(&self, x: f64, y: f64) -> Option<gtk::TextIter> {
+        let (x, y) =
+            self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        self.view.iter_at_location(x, y).filter(|at| at.has_tag(&self.tags.link))
+    }
+
+    /// The mouse cursor for these widget coordinates: a hand over what reacts to
+    /// clicks.
+    fn cursor_name(&self, x: f64, y: f64) -> &'static str {
+        let clickable = self.checkbox_at(x, y).is_some() || self.link_under(x, y).is_some();
+        if clickable { "pointer" } else { "text" }
+    }
+
+    /// A character of the link that the cursor is in, or right next to.
+    fn link_at_cursor(&self) -> Option<gtk::TextIter> {
+        let at = self.cursor();
+        let mut before = at;
+        before.backward_char();
+        [at, before].into_iter().find(|at| at.has_tag(&self.tags.link))
+    }
+
+    /// Where the link around this character starts and ends.
+    fn link_range(&self, at: gtk::TextIter) -> (gtk::TextIter, gtk::TextIter) {
+        let address = self.link_at(&at);
+        let (mut start, mut end) = (at, at);
+        while !start.starts_line() {
+            let mut before = start;
+            before.backward_char();
+            if self.link_at(&before) != address {
+                break;
+            }
+            start = before;
+        }
+        while !end.ends_line() && self.link_at(&end) == address {
+            end.forward_char();
+        }
+        (start, end)
+    }
+
+    /// Makes this text link to an address, or to nothing.
+    fn set_link(&self, start: &gtk::TextIter, end: &gtk::TextIter, address: Option<&str>) {
+        let mut old = HashSet::new();
+        let mut at = *start;
+        while at < *end {
+            let is_address =
+                |tag: &gtk::TextTag| tag.name().is_some_and(|name| name.starts_with(LINK_TAG));
+            old.extend(at.tags().into_iter().filter(is_address));
+            if !at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+                break;
+            }
+        }
+        for tag in old {
+            self.buffer.remove_tag(&tag, start, end);
+        }
+        if let Some(address) = address {
+            let (name, table) = (format!("{LINK_TAG}{address}"), self.buffer.tag_table());
+            let tag = table.lookup(&name).unwrap_or_else(|| {
+                let tag = gtk::TextTag::new(Some(&name));
+                table.add(&tag);
+                tag
+            });
+            self.set_tag(&tag, start, end, true);
+        }
+        self.set_tag(&self.tags.link, start, end, address.is_some());
+    }
+
+    fn open_link(self: &Rc<Self>, address: &str) {
+        let window = self.view.root().and_downcast::<gtk::Window>();
+        let this = Rc::downgrade(self);
+        gtk::UriLauncher::new(address).launch(
+            window.as_ref(),
+            gio::Cancellable::NONE,
+            move |opened| {
+                if let Err(error) = opened
+                    && !error.matches(gtk::DialogError::Dismissed)
+                {
+                    with(&this, |e| (e.on_message)(&format!("Couldn’t open link: {error}")));
+                }
+            },
+        );
+    }
+
+    /// Asks for the address of the selected text, of the link at the cursor, or
+    /// of new text.
+    pub fn edit_link(self: &Rc<Self>) {
+        let (mut start, end) = match self.buffer.selection_bounds() {
+            Some(selected) => selected,
+            None => match self.link_at_cursor() {
+                Some(at) => self.link_range(at),
+                None => (self.cursor(), self.cursor()),
+            },
+        };
+        // List marks can't be part of a link.
+        let skip = self.items()[start.line() as usize].skip;
+        if start.line_offset() < skip {
+            start.set_line_offset(skip);
+        }
+        let end = end.max(start);
+        self.show_link_dialog(start, end);
+    }
+
+    fn show_link_dialog(self: &Rc<Self>, start: gtk::TextIter, end: gtk::TextIter) {
+        if self.link_dialog.borrow().is_some() {
+            return;
+        }
+        let before: String = self.buffer.text(&start, &end, true).into();
+        let mut at = start;
+        let mut old = self.link_at(&at).filter(|_| start < end);
+        while old.is_none() && at.forward_to_tag_toggle(Some(&self.tags.link)) && at < end {
+            old = self.link_at(&at);
+        }
+
+        let text = adw::EntryRow::builder().title("Text").activates_default(true).build();
+        text.set_text(&before);
+        // Several lines stay as they are.
+        text.set_visible(!before.contains('\n'));
+        let address = adw::EntryRow::builder().title("Address").activates_default(true).build();
+        address.set_input_purpose(gtk::InputPurpose::Url);
+        address.set_text(old.as_deref().unwrap_or_default());
+        let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
+        rows.add_css_class("boxed-list");
+        rows.append(&text);
+        rows.append(&address);
+
+        let heading = if old.is_some() { "Edit Link" } else { "Insert Link" };
+        let dialog = adw::AlertDialog::new(Some(heading), None);
+        dialog.set_extra_child(Some(&rows));
+        dialog.add_response("cancel", "_Cancel");
+        if old.is_some() {
+            dialog.add_response("remove", "_Remove Link");
+            dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        }
+        dialog.add_response("apply", if old.is_some() { "_Save" } else { "_Insert" });
+        dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
+        dialog.set_response_enabled("apply", old.is_some());
+        dialog.set_default_response(Some("apply"));
+        dialog.set_close_response("cancel");
+        let weak = dialog.downgrade();
+        address.connect_changed(move |address| {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.set_response_enabled("apply", !address.text().trim().is_empty());
+            }
+        });
+
+        // Changes from outside close the dialog, so these stay right.
+        let (from, to) = (start.offset(), end.offset());
+        let this = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            with(&this, |e| {
+                let Some(LinkDialog { text, address, .. }) = e.link_dialog.take() else { return };
+                let (start, end) = (e.buffer.iter_at_offset(from), e.buffer.iter_at_offset(to));
+                match response {
+                    "remove" => e.edit(|| e.set_link(&start, &end, None)),
+                    "apply" => {
+                        let typed = address.text();
+                        let address = match &old {
+                            Some(old) if **old == *typed => typed.to_string(),
+                            _ => markdown::complete_address(&typed),
+                        };
+                        let text = text.text();
+                        // As in the address, so that there is something to see.
+                        let text = if text.trim().is_empty() { typed.trim() } else { &text };
+                        let text = (*text != before && !before.contains('\n')).then_some(text);
+                        e.apply_link(start, end, text, &address);
+                    }
+                    _ => {}
+                }
+            });
+        });
+        dialog.present(Some(&self.view));
+        address.grab_focus();
+        self.link_dialog.replace(Some(LinkDialog { dialog, text, address }));
+    }
+
+    /// Links this text to an address, after replacing it with `text` if given.
+    fn apply_link(
+        self: &Rc<Self>,
+        mut start: gtk::TextIter,
+        mut end: gtk::TextIter,
+        text: Option<&str>,
+        address: &str,
+    ) {
+        self.edit(|| {
+            if let Some(text) = text {
+                let style = if start == end { self.style.get() } else { self.style_at(&start) };
+                let from = start.offset();
+                self.buffer.delete(&mut start, &mut end);
+                self.buffer.insert(&mut end, text);
+                start = self.buffer.iter_at_offset(from);
+                self.apply_style(&start, &end, style);
+            }
+            self.set_link(&start, &end, Some(address));
+            self.buffer.place_cursor(&end);
+        });
+        self.cursor_moved();
+    }
+
+    /// After a closing parenthesis: turn a typed "[text](address)" into a link.
+    fn convert_link(&self) {
+        let cursor = self.cursor();
+        let line = cursor.line();
+        let mut start = self.line_start(line);
+        start.forward_chars(self.items()[line as usize].skip);
+        if start >= cursor || self.is_fenced(line) {
+            return;
+        }
+        let from = start.offset();
+        let typed = self.buffer.text(&start, &cursor, true);
+        let Some((open, close, address)) = markdown::typed_link(&typed) else { return };
+        // One undo brings back the literal text.
+        self.commit();
+        let at = |offset: usize| self.buffer.iter_at_offset(from + offset as i32);
+        self.buffer.delete(&mut at(close), &mut self.cursor());
+        self.buffer.delete(&mut at(open), &mut at(open + 1));
+        self.set_link(&at(open), &at(close - 1), Some(&address));
+    }
+
+    /// Whether a line is part of a code block, which has no formatting.
+    fn is_fenced(&self, line: i32) -> bool {
+        let texts: Vec<String> = (0..self.buffer.line_count()).map(|l| self.line_text(l)).collect();
+        markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>())[line as usize]
     }
 
     // ---- Title ----
@@ -763,6 +1137,10 @@ impl Editor {
     /// Calls `f` whenever the user starts or stops editing the title.
     pub fn connect_renaming(&self, f: impl Fn(bool) + 'static) {
         self.title_stack.connect_visible_child_name_notify(move |stack| f(is_renaming(stack)));
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        is_renaming(&self.title_stack)
     }
 
     fn start_rename(&self) {
@@ -1569,7 +1947,7 @@ impl Editor {
             let end = self.line_end(i as i32);
             let mut spans: Vec<Span> = Vec::new();
             while at < end {
-                let style = self.style_at(&at);
+                let (style, link) = (self.style_at(&at), self.link_at(&at));
                 let mut next = at;
                 next.forward_to_tag_toggle(None::<&gtk::TextTag>);
                 if next > end {
@@ -1577,8 +1955,10 @@ impl Editor {
                 }
                 let text = self.buffer.text(&at, &next, true);
                 match spans.last_mut() {
-                    Some(span) if span.style == style => span.text.push_str(&text),
-                    _ => spans.push(Span { text: text.into(), style }),
+                    Some(span) if span.style == style && span.link == link => {
+                        span.text.push_str(&text);
+                    }
+                    _ => spans.push(Span { text: text.into(), style, link }),
                 }
                 at = next;
             }
@@ -1588,6 +1968,10 @@ impl Editor {
     }
 
     fn set_lines(self: &Rc<Self>, lines: &[impl Borrow<Line>], cursor: i32) {
+        // It is about text that is about to go.
+        if let Some(LinkDialog { dialog, .. }) = self.link_dialog.take() {
+            dialog.force_close();
+        }
         for item in self.checking.take() {
             self.buffer.delete_mark(&item.mark);
         }
@@ -1602,7 +1986,9 @@ impl Editor {
             for span in &line.spans {
                 let start = end.offset();
                 self.buffer.insert(&mut end, &span.text);
-                self.apply_style(&self.buffer.iter_at_offset(start), &end, span.style);
+                let start = self.buffer.iter_at_offset(start);
+                self.apply_style(&start, &end, span.style);
+                self.set_link(&start, &end, span.link.as_deref());
             }
         }
         self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
@@ -1656,6 +2042,11 @@ impl Editor {
         let mut start = *end;
         start.backward_chars(text.chars().count() as i32);
         self.apply_style(&start, end, self.style.get());
+        // Only text typed inside of a link becomes part of it.
+        let mut before = start;
+        before.backward_char();
+        let link = self.link_at(end).filter(|link| self.link_at(&before).as_ref() == Some(link));
+        self.set_link(&start, end, link.as_deref());
         self.set_tag(&self.tags.prefix, &start, end, false);
         if text.contains('\n') {
             let pasted = text.lines().filter_map(|l| markdown::number_prefix(l)).map(|(n, _)| n);
@@ -1717,6 +2108,9 @@ impl Editor {
         for (list, button) in &self.list_buttons {
             button.set_active(list.matches(kind));
         }
+        let selected = self.buffer.selection_bounds();
+        let link = selected.map_or_else(|| self.link_at_cursor(), |(start, _)| Some(start));
+        self.link_button.set_active(link.is_some_and(|at| at.has_tag(&self.tags.link)));
     }
 
     /// Repairs the buffer after an edit. Runs once per user action.
@@ -1732,6 +2126,8 @@ impl Editor {
             self.continue_list();
         } else if inserted == " " {
             self.start_list();
+        } else if inserted.ends_with(')') {
+            self.convert_link();
         }
         self.arrange();
         let mut checklist = false;
@@ -1765,6 +2161,15 @@ impl Editor {
                 self.set_tag(&self.tags.prefix, &start, &content, true);
                 self.set_tag(&self.tags.prefix, &content, &whole, false);
                 self.set_level_tag(&start, &whole, level, is_check);
+            }
+            // Neither list marks nor line breaks are part of links.
+            for (from, to) in [(&start, &content), (&end, &whole)] {
+                let mut toggle = *from;
+                let linked = from.has_tag(&self.tags.link)
+                    || (toggle.forward_to_tag_toggle(Some(&self.tags.link)) && toggle < *to);
+                if linked && from < to {
+                    self.set_link(from, to, None);
+                }
             }
             self.set_tag(&self.tags.done, &start, &content, false);
             self.set_tag(&self.tags.done, &content, &end, kind == Kind::Check(true));
@@ -1846,8 +2251,7 @@ impl Editor {
                 _ => return,
             },
         };
-        let texts: Vec<String> = (0..self.buffer.line_count()).map(|l| self.line_text(l)).collect();
-        if markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>())[line as usize] {
+        if self.is_fenced(line) {
             return;
         }
         // One undo brings back the literal text.
@@ -2224,6 +2628,67 @@ pub mod tests {
     impl Editor {
         pub fn in_conflict(&self) -> bool {
             self.conflict_bar.reveals_child()
+        }
+
+        /// The address linked at each place where that changes, by offset.
+        pub fn links(&self) -> Vec<(i32, Option<String>)> {
+            let mut found = Vec::new();
+            for offset in 0..self.buffer.char_count() {
+                let link = self.link_at(&self.buffer.iter_at_offset(offset));
+                let link = link.map(|link| link.to_string());
+                if found.last().map_or(&None, |(_, last)| last) != &link {
+                    found.push((offset, link));
+                }
+            }
+            found
+        }
+
+        /// The heading, text and address in the link dialog.
+        pub fn link_dialog(&self) -> Option<(String, String, String)> {
+            let dialog = self.link_dialog.borrow();
+            let LinkDialog { dialog, text, address } = dialog.as_ref()?;
+            Some((dialog.heading()?.into(), text.text().into(), address.text().into()))
+        }
+
+        pub fn answer_link(&self, text: Option<&str>, address: &str, response: &str) {
+            let (dialog, text_row, address_row) = {
+                let dialog = self.link_dialog.borrow();
+                let d = dialog.as_ref().expect("a link dialog");
+                (d.dialog.clone(), d.text.clone(), d.address.clone())
+            };
+            if let Some(text) = text {
+                text_row.set_text(text);
+            }
+            address_row.set_text(address);
+            assert_eq!(dialog.is_response_enabled("apply"), !address.trim().is_empty());
+            dialog.emit_by_name::<()>("response", &[&response]);
+            dialog.force_close();
+        }
+
+        /// Uses the context menu as if this character was right-clicked.
+        /// Returns the labels in it.
+        pub fn menu(self: &Rc<Self>, offset: i32, run: Option<&str>) -> Vec<String> {
+            let at = self.buffer.iter_at_offset(offset);
+            let area = self.view.iter_location(&at);
+            let (x, y) = self.view.buffer_to_window_coords(
+                gtk::TextWindowType::Widget,
+                area.x() + area.width() / 2,
+                area.y() + area.height() / 2,
+            );
+            let hand = self.cursor_name(x.into(), y.into()) == "pointer";
+            assert_eq!(hand, self.link_at(&at).is_some());
+            self.prepare_menu(self.link_under(x.into(), y.into()));
+            let menu = self.view.extra_menu().unwrap().item_link(0, "section").unwrap();
+            if let Some(action) = run {
+                self.view.activate_action(action, None).unwrap();
+            }
+            (0..menu.n_items())
+                .map(|i| menu.item_attribute_value(i, "label", None).unwrap().get().unwrap())
+                .collect()
+        }
+
+        pub fn link_color(&self) -> gdk::RGBA {
+            self.tags.link.foreground_rgba().unwrap()
         }
 
         pub fn choose(&self, keep_mine: bool) {

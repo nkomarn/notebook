@@ -18,8 +18,8 @@ the design decisions, but I did not write the code and claim no credit for it.
 
 ## Features
 
-- Bold, italic and underlined text, bullet and numbered lists, and checklists,
-  which can be nested
+- Bold, italic and underlined text, links, bullet and numbered lists, and
+  checklists, which can be nested
 - Saves as you type
 - Focus mode, which grays out everything but the current line
 - Adjustable zoom, and optional full-width text
@@ -44,6 +44,8 @@ run `git pull` and `./install.sh` again.
 |---|---|
 | Ctrl+N | New note |
 | Ctrl+B / I / U | Bold, italic, underline |
+| Ctrl+K | Link the selected text, or edit the link at the cursor |
+| Ctrl+click | Open a link |
 | Ctrl+Z / Ctrl+Shift+Z | Undo, redo |
 | Ctrl+Shift+F | Focus mode |
 | Ctrl+Plus / Minus / 0 | Zoom in, out, reset |
@@ -61,7 +63,7 @@ heading on the first line. The folder button above the note list opens it in you
 file manager. Deleted notes go to the system trash.
 
 The files are standard Markdown, plus `<u>` for underline, which Markdown lacks.
-Syntax the editor has no visual form for (links, code, tables) is shown as text
+Syntax the editor has no visual form for (images, code, tables) is shown as text
 and kept as is.
 
 Zoom, full width and focus mode apply to all notes and are remembered, as are the

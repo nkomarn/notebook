@@ -1,4 +1,5 @@
-//! A text view that draws checkboxes over the characters tagged as such.
+//! A text view that draws checkboxes over the characters tagged as such, and
+//! its own underlines.
 //!
 //! The characters stay in the text, invisible, so that everything else can
 //! treat a checkbox as text.
@@ -13,6 +14,8 @@ const BOX_SIZE: f32 = 20.0;
 const RADIUS: f32 = 6.0;
 const BORDER: f32 = 2.0;
 const PADDING: f32 = 3.0;
+/// From the baseline of the text to the line under it. Fonts put it closer.
+const UNDERLINE_GAP: f32 = 3.0;
 
 /// What the text on screen depends on, other than the blinking cursor.
 #[derive(Clone, PartialEq)]
@@ -31,6 +34,7 @@ mod imp {
     pub struct NoteView {
         pub check: OnceCell<gtk::TextTag>,
         pub faint: OnceCell<Vec<(gtk::TextTag, f64)>>,
+        pub underlined: OnceCell<Vec<gtk::TextTag>>,
         pub scale: Cell<f32>,
         /// Counts changes to the text and its tags.
         pub version: Cell<u32>,
@@ -70,7 +74,13 @@ mod imp {
             match layer {
                 // Below the cursor, which would be hidden otherwise.
                 gtk::TextViewLayer::BelowText => self.obj().draw_checks(&snapshot),
-                gtk::TextViewLayer::AboveText => self.obj().repaint_text(&snapshot),
+                // Above selections, which would hide them.
+                gtk::TextViewLayer::AboveText => {
+                    for (area, color) in self.obj().underlines() {
+                        snapshot.append_color(&color, &area);
+                    }
+                    self.obj().repaint_text(&snapshot);
+                }
                 _ => {}
             }
         }
@@ -111,6 +121,88 @@ impl NoteView {
         buffer.connect_remove_tag(move |_, _, _, _| f());
         buffer.tag_table().connect_tag_changed(move |_, _, _| changed());
         view
+    }
+
+    /// Draws a line under all text with one of these tags.
+    pub fn set_underlined(&self, tags: Vec<gtk::TextTag>) {
+        self.imp().underlined.set(tags).expect("only set once");
+    }
+
+    /// The visible underlines and their colors, in buffer coordinates.
+    pub fn underlines(&self) -> Vec<(graphene::Rect, gdk::RGBA)> {
+        let mut found = Vec::new();
+        let Some(tags) = self.imp().underlined.get() else { return found };
+        let scale = self.imp().scale.get();
+        let thickness = scale.round().max(1.0);
+        let visible = self.visible_rect();
+        let bottom = visible.y() + visible.height();
+        let (mut at, _) = self.line_at_y(visible.y());
+        while self.line_yrange(&at).0 <= bottom {
+            let mut next = at;
+            let more = next.forward_to_tag_toggle(None::<&gtk::TextTag>);
+            if !tags.iter().any(|tag| at.has_tag(tag)) {
+                if !more {
+                    break;
+                }
+                at = next;
+                continue;
+            }
+            let colored = at.tags().into_iter().rev().find(|tag| tag.is_foreground_set());
+            let color = colored.and_then(|tag| tag.foreground_rgba());
+            let color = color.unwrap_or_else(|| self.color());
+            // One line for each row that the text is wrapped to.
+            let mut row: Option<(gdk::Rectangle, f32)> = None;
+            let mut add = |row: Option<(gdk::Rectangle, f32)>| {
+                if let Some((area, baseline)) = row {
+                    // Whole pixels keep the edges sharp.
+                    let y = (baseline + UNDERLINE_GAP * scale).round();
+                    let (x, width) = (area.x() as f32, area.width() as f32);
+                    found.push((graphene::Rect::new(x, y, width, thickness), color));
+                }
+            };
+            while at < next {
+                let area = self.iter_location(&at);
+                // Not under the space where a line is wrapped.
+                let mut after = at;
+                after.forward_char();
+                let wrapped = at.char() == ' ' && self.starts_display_line(&after);
+                if !wrapped && !at.ends_line() {
+                    row = match row {
+                        Some((whole, baseline)) if whole.y() == area.y() => {
+                            Some((whole.union(&area), baseline))
+                        }
+                        old => {
+                            add(old);
+                            Some((area, self.baseline(&at, &area)))
+                        }
+                    };
+                }
+                at = after;
+            }
+            add(row);
+            if !more {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Where the letters of the row with this character stand. `area` is that of
+    /// the character.
+    fn baseline(&self, at: &gtk::TextIter, area: &gdk::Rectangle) -> f32 {
+        let context = self.pango_context();
+        let metrics = context.metrics(None, None);
+        let pixels = |size: i32| size as f32 / gtk::pango::SCALE as f32;
+        let mut ascent = pixels(metrics.ascent());
+        if (pixels(metrics.height()) - area.height() as f32).abs() >= 1.0 {
+            // Characters from another font, such as emoji, made the row taller.
+            let (mut start, mut end) = (*at, *at);
+            self.backward_display_line_start(&mut start);
+            self.forward_display_line_end(&mut end);
+            let text = self.buffer().text(&start, &end, true);
+            ascent = pixels(self.create_pango_layout(Some(&text)).baseline());
+        }
+        area.y() as f32 + ascent
     }
 
     /// Makes GTK draw all visible text again if any of it looks different.
