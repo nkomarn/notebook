@@ -11,6 +11,7 @@ use gtk::{gio, glib};
 use list::NoteList;
 use settings::Settings;
 use std::cell::{OnceCell, RefCell};
+use std::io;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 use store::{Note, Store};
@@ -173,33 +174,33 @@ impl App {
         action("zoom-in", |app| app.zoom(settings::zoom_in(app.editor.zoom())));
         action("zoom-out", |app| app.zoom(settings::zoom_out(app.editor.zoom())));
         action("zoom-reset", |app| app.zoom(Some(settings::DEFAULT_ZOOM)));
-        let focus = gio::SimpleAction::new_stateful("focus-mode", None, &false.to_variant());
-        let app = Rc::downgrade(&this);
-        focus.connect_change_state(move |action, state| {
-            let Some(on) = state.and_then(|state| state.get::<bool>()) else { return };
-            with(&app, |app| {
-                app.edit(|e| {
+        // Buttons that stay on or off, for all notes and the next start too.
+        let toggle = |name: &str, on: bool, set: fn(&App, bool) -> io::Result<()>| {
+            let action = gio::SimpleAction::new_stateful(name, None, &on.to_variant());
+            let app = Rc::downgrade(&this);
+            action.connect_change_state(move |action, state| {
+                let Some(on) = state.and_then(|state| state.get::<bool>()) else { return };
+                with(&app, |app| {
+                    if !app.editing() {
+                        return;
+                    }
                     action.set_state(&on.to_variant());
-                    e.set_focus_mode(on);
-                });
-            });
-        });
-        this.window.add_action(&focus);
-        let wide = gio::SimpleAction::new_stateful("wide", None, &this.settings.wide().to_variant());
-        let app = Rc::downgrade(&this);
-        wide.connect_change_state(move |action, state| {
-            let Some(on) = state.and_then(|state| state.get::<bool>()) else { return };
-            with(&app, |app| {
-                app.edit(|e| {
-                    action.set_state(&on.to_variant());
-                    e.set_wide(on);
-                    if let Err(e) = app.settings.set_wide(on) {
-                        app.toast(&format!("Couldn’t save width: {e}"));
+                    if let Err(e) = set(app, on) {
+                        app.toast(&format!("Couldn’t save setting: {e}"));
                     }
                 });
             });
+            this.window.add_action(&action);
+        };
+        toggle("focus-mode", this.settings.focus_mode(), |app, on| {
+            app.editor.set_focus_mode(on);
+            app.settings.set_focus_mode(on)
         });
-        this.window.add_action(&wide);
+        toggle("wide", this.settings.wide(), |app, on| {
+            app.editor.set_wide(on);
+            app.settings.set_wide(on)
+        });
+        this.editor.set_focus_mode(this.settings.focus_mode());
         this.editor.set_wide(this.settings.wide());
         // The title has its own undo, and no formatting.
         let app = Rc::downgrade(&this);
@@ -1109,11 +1110,27 @@ mod tests {
         manager.set_color_scheme(adw::ColorScheme::ForceDark);
         check_sync(&app, &dir, &data.join("Trash/files"));
 
-        // The next start uses the stored zoom.
+        // The next start uses the stored settings.
         app.settings.set_zoom(150).unwrap();
+        e.open_new();
+        app.show_editor();
+        toggle_focus();
+        assert!(app.settings.focus_mode());
         let next = App::new(&gtk_app, Store::new(dir.clone()), Settings::new(data.join("config")));
         assert_eq!(next.editor.zoom(), 150);
         assert_eq!(next.window.action_state("wide"), Some(true.to_variant()));
+        assert_eq!(next.window.action_state("focus-mode"), Some(true.to_variant()));
+        next.window.present();
+        let path = dir.join("focus.md");
+        fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        next.editor.open(&path).unwrap();
+        next.show_editor();
+        wait(500);
+        assert_eq!(next.editor.unfocused(), [1, 2]);
+        gio::prelude::ActionGroupExt::activate_action(&next.window, "focus-mode", None);
+        wait(500);
+        assert!(next.editor.unfocused().is_empty());
+        assert!(!next.settings.focus_mode());
         next.window.destroy();
 
         app.window.destroy();

@@ -48,6 +48,17 @@ impl Settings {
         store::save(&self.file, &keys.to_data())
     }
 
+    /// Whether all lines but the current one are gray.
+    pub fn focus_mode(&self) -> bool {
+        self.read().boolean("editor", "focus-mode").unwrap_or(false)
+    }
+
+    pub fn set_focus_mode(&self, on: bool) -> io::Result<()> {
+        let keys = self.read();
+        keys.set_boolean("editor", "focus-mode", on);
+        store::save(&self.file, &keys.to_data())
+    }
+
     /// The stored settings, or none if the file is missing or damaged.
     fn read(&self) -> glib::KeyFile {
         let keys = glib::KeyFile::new();
@@ -62,7 +73,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn zoom_is_stored() {
+    fn settings_are_stored() {
         let dir = std::env::temp_dir().join(format!("notes-settings-{}", std::process::id()));
         let settings = Settings::new(dir.clone());
         assert_eq!(settings.zoom(), 100);
@@ -81,6 +92,9 @@ mod tests {
         settings.set_wide(true).unwrap();
         settings.set_zoom(90).unwrap();
         assert_eq!((settings.zoom(), settings.wide()), (90, true));
+        assert!(!settings.focus_mode());
+        settings.set_focus_mode(true).unwrap();
+        assert_eq!((settings.zoom(), settings.wide(), settings.focus_mode()), (90, true, true));
         fs::remove_dir_all(dir).unwrap();
     }
 

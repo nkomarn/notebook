@@ -62,7 +62,8 @@ The files are standard Markdown, plus `<u>` for underline, which Markdown lacks.
 Syntax the editor has no visual form for (links, code, tables, nested lists) is
 shown as text and kept as is.
 
-Settings are stored separately, in `~/.config/notes/settings.ini`.
+Zoom, full width and focus mode apply to all notes and are remembered. These
+settings are stored separately, in `~/.config/notes/settings.ini`.
 
 ## Backup and sync
 
