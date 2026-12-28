@@ -7,15 +7,15 @@
     </linearGradient>
   </defs>
   <!-- Back cover, pages and their shadow. -->
-  <path d="M30 22h66a10 10 0 0 1 10 10v70a10 10 0 0 1-10 10H30a8 8 0 0 1-8-8V30z" fill="#42684c"/>
+  <path d="M30 22h66a10 10 0 0 1 10 10v70a10 10 0 0 1-10 10H30a8 8 0 0 1-8-8V30z" fill="#447316"/>
   <path d="M30 90h72v12a6 6 0 0 1-6 6H30a4 4 0 0 1-4-4V90z" fill="url(#pages)"/>
   <path d="M26 92h76v9a10 10 0 0 1-6 2H26z" fill="#000" fill-opacity="0.12"/>
   <!-- Front cover, with a lower edge, a spine and an elastic band. -->
-  <path d="M30 12h66a10 10 0 0 1 10 10v68a10 10 0 0 1-10 10H22V20a8 8 0 0 1 8-8z" fill="#5a8565"/>
-  <path d="M30 8h66a10 10 0 0 1 10 10v68a10 10 0 0 1-10 10H22V16a8 8 0 0 1 8-8z" fill="#86b08e"/>
-  <path d="M30 8h6v88H22V16a8 8 0 0 1 8-8z" fill="#709b79"/>
-  <path d="M84 8h7v88h-7z" fill="#5a8565"/>
-  <path d="M84 96h7v16h-7z" fill="#36563f"/>
+  <path d="M30 12h66a10 10 0 0 1 10 10v68a10 10 0 0 1-10 10H22V20a8 8 0 0 1 8-8z" fill="#5c961f"/>
+  <path d="M30 8h66a10 10 0 0 1 10 10v68a10 10 0 0 1-10 10H22V16a8 8 0 0 1 8-8z" fill="#8ecb3c"/>
+  <path d="M30 8h6v88H22V16a8 8 0 0 1 8-8z" fill="#76b42b"/>
+  <path d="M84 8h7v88h-7z" fill="#5c961f"/>
+  <path d="M84 96h7v16h-7z" fill="#365c11"/>
   <!-- Bookmark. -->
   <path d="M46 102h16v22l-8-7-8 7z" fill="#e01b24"/>
   <path d="M46 102h16v5H46z" fill="#a51d2d"/>
