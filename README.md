@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Made with AI.** All of the code in this app was written by AI (Claude, by
+> Anthropic). I steered the design decisions, but I did not write the code and
+> claim no credit for it.
+
 <img src="data/xyz.kyta.Notebook.svg" alt="" width="96">
 
 # Notebook
@@ -10,11 +15,6 @@ back them up like any other files, and take them with you if you ever switch to
 another app.
 
 <img src="data/screenshot.png" alt="A note with a checklist open in Notebook" width="720">
-
-## Made with AI
-
-All of the code in this app was written by AI (Claude, by Anthropic). I steered
-the design decisions, but I did not write the code and claim no credit for it.
 
 ## Features
 
