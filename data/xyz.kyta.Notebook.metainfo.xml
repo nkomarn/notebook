@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>xyz.kyta.Notebook</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Notebook</name>
+  <summary>Write simple notes, stored as markdown</summary>
+  <developer id="xyz.kyta">
+    <name>Mykyta</name>
+  </developer>
+  <url type="homepage">https://kyta.xyz</url>
+  <description>
+    <p>
+      A small notetaking app with checklists, basic formatting and a focus mode.
+      Notes save themselves as markdown files.
+    </p>
+  </description>
+  <launchable type="desktop-id">xyz.kyta.Notebook.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+</component>

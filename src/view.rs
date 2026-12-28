@@ -1,0 +1,216 @@
+//! A text view that draws checkboxes over the characters tagged as such.
+//!
+//! The characters stay in the text, invisible, so that everything else can
+//! treat a checkbox as text.
+
+use adw::prelude::*;
+use adw::subclass::prelude::*;
+use gtk::{gdk, glib, graphene, gsk};
+use std::cell::{Cell, OnceCell, RefCell};
+
+/// Sizes at 100 % zoom, the same as Adwaita's check buttons.
+const BOX_SIZE: f32 = 20.0;
+const RADIUS: f32 = 6.0;
+const BORDER: f32 = 2.0;
+const PADDING: f32 = 3.0;
+
+/// What the text on screen depends on, other than the blinking cursor.
+#[derive(Clone, PartialEq)]
+pub struct Look {
+    version: u32,
+    visible: gdk::Rectangle,
+    height: f64,
+    font: Option<gtk::pango::FontDescription>,
+    color: gdk::RGBA,
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct NoteView {
+        pub check: OnceCell<gtk::TextTag>,
+        pub faint: OnceCell<Vec<(gtk::TextTag, f64)>>,
+        pub scale: Cell<f32>,
+        /// Counts changes to the text and its tags.
+        pub version: Cell<u32>,
+        pub look: RefCell<Option<Look>>,
+        pub repaints: Cell<u32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for NoteView {
+        const NAME: &'static str = "NotebookNoteView";
+        type Type = super::NoteView;
+        type ParentType = gtk::TextView;
+    }
+
+    impl ObjectImpl for NoteView {
+        fn constructed(&self) {
+            self.parent_constructed();
+            self.scale.set(1.0);
+            let style = adw::StyleManager::default();
+            let view = self.obj().downgrade();
+            let redraw = move |_: &adw::StyleManager| {
+                if let Some(view) = view.upgrade() {
+                    view.queue_draw();
+                }
+            };
+            style.connect_accent_color_rgba_notify(redraw.clone());
+            style.connect_dark_notify(redraw.clone());
+            style.connect_high_contrast_notify(redraw);
+        }
+    }
+
+    impl WidgetImpl for NoteView {}
+
+    impl TextViewImpl for NoteView {
+        fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
+            self.parent_snapshot_layer(layer, snapshot.clone());
+            if layer == gtk::TextViewLayer::AboveText {
+                self.obj().draw_checks(&snapshot);
+                self.obj().repaint_text(&snapshot);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct NoteView(ObjectSubclass<imp::NoteView>)
+        @extends gtk::TextView, gtk::Widget,
+        @implements gtk::Accessible, gtk::AccessibleText, gtk::Buildable,
+            gtk::ConstraintTarget, gtk::Scrollable;
+}
+
+impl NoteView {
+    /// Shows `buffer`, with a checkbox for each character tagged `check`. The
+    /// tags in `faint` give theirs an opacity.
+    pub fn new(
+        buffer: &gtk::TextBuffer,
+        check: &gtk::TextTag,
+        faint: Vec<(gtk::TextTag, f64)>,
+    ) -> Self {
+        let view: Self = glib::Object::builder().property("buffer", buffer).build();
+        view.imp().check.set(check.clone()).expect("only set here");
+        view.imp().faint.set(faint).expect("only set here");
+
+        let weak = view.downgrade();
+        let changed = move || {
+            if let Some(view) = weak.upgrade() {
+                let version = &view.imp().version;
+                version.set(version.get().wrapping_add(1));
+            }
+        };
+        let f = changed.clone();
+        buffer.connect_changed(move |_| f());
+        let f = changed.clone();
+        buffer.connect_apply_tag(move |_, _, _, _| f());
+        let f = changed.clone();
+        buffer.connect_remove_tag(move |_, _, _, _| f());
+        buffer.tag_table().connect_tag_changed(move |_, _, _| changed());
+        view
+    }
+
+    /// Makes GTK draw all visible text again if any of it looks different.
+    ///
+    /// On its own, GTK only redraws the area that the changed letters should
+    /// cover. Font hinting can move their edges a pixel further, which would
+    /// leave traces of the old text there. An invisible rectangle that changes
+    /// along with the text covers these edges too.
+    fn repaint_text(&self, snapshot: &gtk::Snapshot) {
+        let imp = self.imp();
+        let visible = self.visible_rect();
+        let look = Look {
+            version: imp.version.get(),
+            visible,
+            height: self.vadjustment().map_or(0.0, |adjustment| adjustment.upper()),
+            font: self.pango_context().font_description(),
+            color: self.color(),
+        };
+        if imp.look.borrow().as_ref() != Some(&look) {
+            imp.look.replace(Some(look));
+            imp.repaints.set(imp.repaints.get().wrapping_add(1));
+        }
+        // Different colors, but both fully transparent.
+        let color = if imp.repaints.get() % 2 == 0 { gdk::RGBA::BLACK } else { gdk::RGBA::WHITE };
+        let area = graphene::Rect::new(
+            visible.x() as f32,
+            visible.y() as f32,
+            visible.width() as f32,
+            visible.height() as f32,
+        );
+        snapshot.append_node(gsk::ColorNode::new(&color.with_alpha(0.0), &area));
+    }
+
+    pub fn set_scale(&self, scale: f32) {
+        self.imp().scale.set(scale);
+        self.queue_draw();
+    }
+
+    /// Where the checkbox of the line starting at `at` is, in buffer coordinates.
+    pub fn check_area(&self, at: &gtk::TextIter) -> Option<graphene::Rect> {
+        if !at.has_tag(self.imp().check.get()?) {
+            return None;
+        }
+        let x = self.iter_location(at).x() as f32;
+        // The character itself is shrunk, so center on the space after it.
+        let mut after = *at;
+        after.forward_char();
+        let text = self.iter_location(&after);
+        let size = BOX_SIZE * self.imp().scale.get();
+        // Whole pixels keep the edges sharp.
+        let y = text.y() as f32 + (text.height() as f32 - size) / 2.0;
+        Some(graphene::Rect::new(x, y.round(), size, size))
+    }
+
+    #[cfg(test)]
+    pub fn repaints(&self) -> u32 {
+        self.imp().repaints.get()
+    }
+
+    fn draw_checks(&self, snapshot: &gtk::Snapshot) {
+        let visible = self.visible_rect();
+        let (mut at, _) = self.line_at_y(visible.y());
+        loop {
+            if let Some(area) = self.check_area(&at) {
+                let mut faint = self.imp().faint.get().into_iter().flatten();
+                let opacity = faint.find(|(tag, _)| at.has_tag(tag)).map_or(1.0, |(_, o)| *o);
+                snapshot.push_opacity(opacity);
+                self.draw_check(snapshot, &area, at.char() == '☑');
+                snapshot.pop();
+            }
+            if !at.forward_line() || self.line_yrange(&at).0 > visible.y() + visible.height() {
+                break;
+            }
+        }
+    }
+
+    fn draw_check(&self, snapshot: &gtk::Snapshot, area: &graphene::Rect, checked: bool) {
+        let scale = self.imp().scale.get();
+        let style = adw::StyleManager::default();
+        let outline = gsk::RoundedRect::from_rect(*area, RADIUS * scale);
+        if !checked {
+            let color = self.color();
+            let strength = if style.is_high_contrast() { 0.5 } else { 0.15 };
+            let color = color.with_alpha(color.alpha() * strength);
+            snapshot.append_border(&outline, &[BORDER * scale; 4], &[color; 4]);
+            return;
+        }
+        snapshot.push_rounded_clip(&outline);
+        snapshot.append_color(&style.accent_color_rgba(), area);
+        snapshot.pop();
+
+        let tick = gsk::PathBuilder::new();
+        let point = |x: f32, y: f32| {
+            (area.x() + (PADDING + x) * scale, area.y() + (PADDING + y) * scale)
+        };
+        let ((x1, y1), (x2, y2), (x3, y3)) = (point(2.0, 7.0), point(6.0, 11.0), point(12.0, 3.0));
+        tick.move_to(x1, y1);
+        tick.line_to(x2, y2);
+        tick.line_to(x3, y3);
+        let stroke = gsk::Stroke::new(2.0 * scale);
+        stroke.set_line_cap(gsk::LineCap::Round);
+        stroke.set_line_join(gsk::LineJoin::Round);
+        snapshot.append_stroke(&tick.to_path(), &stroke, &gdk::RGBA::WHITE);
+    }
+}

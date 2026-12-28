@@ -1,0 +1,794 @@
+mod editor;
+mod list;
+mod markdown;
+mod settings;
+mod store;
+mod view;
+
+use adw::prelude::*;
+use editor::{Editor, Format};
+use gtk::{gio, glib};
+use list::NoteList;
+use settings::Settings;
+use std::cell::{OnceCell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+use store::{Note, Store};
+
+const APP_ID: &str = "xyz.kyta.Notebook";
+/// How long to be out of focus before giving unused memory back.
+const TRIM_DELAY: Duration = Duration::from_secs(2);
+
+struct App {
+    window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
+    navigation: adw::NavigationView,
+    editor: Rc<Editor>,
+    list: Rc<NoteList>,
+    settings: Settings,
+    trim_timer: RefCell<Option<glib::SourceId>>,
+}
+
+/// Draws without the GPU: its drivers take far more memory than the whole app.
+/// Must run before GTK and any other thread start.
+fn use_software_renderer() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
+}
+
+/// Returns freed memory to the system, which glibc otherwise holds on to.
+fn trim_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn main() -> glib::ExitCode {
+    use_software_renderer();
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(|app| {
+        for (action, keys) in [
+            ("win.new", &["<Ctrl>n"][..]),
+            ("win.bold", &["<Ctrl>b"]),
+            ("win.italic", &["<Ctrl>i"]),
+            ("win.underline", &["<Ctrl>u"]),
+            ("win.check", &["<Ctrl>Return"]),
+            ("win.undo", &["<Ctrl>z"]),
+            ("win.redo", &["<Ctrl><Shift>z", "<Ctrl>y"]),
+            ("win.focus-mode", &["<Ctrl><Shift>f"]),
+            ("win.zoom-in", &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"]),
+            ("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]),
+            ("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]),
+            ("window.close", &["<Ctrl>w", "<Ctrl>q"]),
+        ] {
+            app.set_accels_for_action(action, keys);
+        }
+    });
+    let main: OnceCell<Rc<App>> = OnceCell::new();
+    app.connect_activate(move |app| {
+        // These folders keep the name from before the app was called Notebook.
+        let store = Store::new(glib::user_data_dir().join("notes"));
+        let settings = Settings::new(glib::user_config_dir().join("notes"));
+        main.get_or_init(|| App::new(app, store, settings)).window.present();
+    });
+    app.run()
+}
+
+/// More room in the rows of the note list than Adwaita gives by default.
+const LIST_CSS: &str = "
+    .notes-list > row > box.header { margin-left: 15px; margin-right: 15px; }
+    .notes-list > row > box.header > box.title {
+        margin-top: 15px;
+        margin-bottom: 15px;
+        border-spacing: 6px;
+    }
+";
+
+/// Styles the note list and the note text, a little softer than the default unless the user asked
+/// for high contrast.
+fn load_css(css: &gtk::CssProvider, style: &adw::StyleManager) {
+    let color = match (style.is_high_contrast(), style.is_dark()) {
+        (true, _) => "",
+        (false, true) => "color: #deddda;",
+        (false, false) => "color: #3d3d3d;",
+    };
+    // Without a background, the window color shows through in any color scheme.
+    css.load_from_string(&format!(
+        "{LIST_CSS} textview.note, textview.note > text {{ background: none; {color} }}"
+    ));
+}
+
+/// Puts letters on whole pixels. By default, GTK places them in between on some
+/// displays, where hinted letters can lose their top row of pixels. Other font
+/// settings still come from the system.
+fn align_text() {
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_font_rendering(gtk::FontRendering::Manual);
+        settings.set_gtk_hint_font_metrics(true);
+    }
+}
+
+impl App {
+    fn new(app: &adw::Application, store: Store, settings: Settings) -> Rc<Self> {
+        align_text();
+        let css = gtk::CssProvider::new();
+        let style = adw::StyleManager::default();
+        load_css(&css, &style);
+        let provider = css.clone();
+        style.connect_dark_notify(move |style| load_css(&provider, style));
+        let provider = css.clone();
+        style.connect_high_contrast_notify(move |style| load_css(&provider, style));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().expect("GTK is running"),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+
+        let this = Rc::new_cyclic(|this: &Weak<Self>| {
+            let error = |this: &Weak<Self>| {
+                let this = this.clone();
+                move |message: &str| with(&this, |app| app.toast(message))
+            };
+            let (open, delete) = (this.clone(), this.clone());
+            let editor = Editor::new(store.clone(), error(this));
+            let list = NoteList::new(
+                store,
+                move |note| with(&open, |app| app.open(note)),
+                move |note| with(&delete, |app| app.delete(note)),
+                error(this),
+            );
+            let navigation = adw::NavigationView::new();
+            navigation.add(&list.page);
+            let toasts = adw::ToastOverlay::new();
+            toasts.set_child(Some(&navigation));
+            let window = adw::ApplicationWindow::builder()
+                .application(app)
+                .title("Notebook")
+                .default_width(720)
+                .default_height(680)
+                .width_request(420)
+                .height_request(300)
+                .content(&toasts)
+                .build();
+            let trim_timer = RefCell::default();
+            Self { window, toasts, navigation, editor, list, settings, trim_timer }
+        });
+
+        let action = |name: &str, run: fn(&Rc<Self>)| {
+            let action = gio::SimpleAction::new(name, None);
+            let app = Rc::downgrade(&this);
+            action.connect_activate(move |_, _| with(&app, run));
+            this.window.add_action(&action);
+        };
+        action("new", Self::new_note);
+        action("bold", |app| app.edit(|e| e.toggle_format(Format::Bold)));
+        action("italic", |app| app.edit(|e| e.toggle_format(Format::Italic)));
+        action("underline", |app| app.edit(|e| e.toggle_format(Format::Underline)));
+        action("check", |app| app.edit(|e| e.toggle_check_at_cursor()));
+        action("undo", |app| app.edit(|e| e.undo()));
+        action("redo", |app| app.edit(|e| e.redo()));
+        action("zoom-in", |app| app.zoom(settings::zoom_in(app.editor.zoom())));
+        action("zoom-out", |app| app.zoom(settings::zoom_out(app.editor.zoom())));
+        action("zoom-reset", |app| app.zoom(Some(settings::DEFAULT_ZOOM)));
+        let focus = gio::SimpleAction::new_stateful("focus-mode", None, &false.to_variant());
+        let app = Rc::downgrade(&this);
+        focus.connect_change_state(move |action, state| {
+            let Some(on) = state.and_then(|state| state.get::<bool>()) else { return };
+            with(&app, |app| {
+                app.edit(|e| {
+                    action.set_state(&on.to_variant());
+                    e.set_focus_mode(on);
+                });
+            });
+        });
+        this.window.add_action(&focus);
+        let wide = gio::SimpleAction::new_stateful("wide", None, &this.settings.wide().to_variant());
+        let app = Rc::downgrade(&this);
+        wide.connect_change_state(move |action, state| {
+            let Some(on) = state.and_then(|state| state.get::<bool>()) else { return };
+            with(&app, |app| {
+                app.edit(|e| {
+                    action.set_state(&on.to_variant());
+                    e.set_wide(on);
+                    if let Err(e) = app.settings.set_wide(on) {
+                        app.toast(&format!("Couldn’t save width: {e}"));
+                    }
+                });
+            });
+        });
+        this.window.add_action(&wide);
+        this.editor.set_wide(this.settings.wide());
+        // The title has its own undo, and no formatting.
+        let app = Rc::downgrade(&this);
+        this.editor.connect_renaming(move |renaming| {
+            with(&app, |app| {
+                for name in ["undo", "redo", "bold", "italic", "underline", "check"] {
+                    app.enable(name, !renaming);
+                }
+            });
+        });
+        this.show_zoom(this.settings.zoom());
+
+        let app = Rc::downgrade(&this);
+        this.navigation.connect_popped(move |_, _| with(&app, Self::left_editor));
+        let app = Rc::downgrade(&this);
+        this.window.connect_close_request(move |_| {
+            let Some(app) = app.upgrade() else { return glib::Propagation::Proceed };
+            app.close()
+        });
+        let app = Rc::downgrade(&this);
+        this.window.connect_is_active_notify(move |window| {
+            with(&app, |app| {
+                if window.is_active() {
+                    app.focused();
+                } else {
+                    app.unfocused();
+                }
+            });
+        });
+        this.list.refresh();
+        this
+    }
+
+    fn focused(&self) {
+        if let Some(timer) = self.trim_timer.take() {
+            timer.remove();
+        }
+        // Pick up files changed by other programs in the meantime.
+        if !self.editing() {
+            self.list.refresh();
+        }
+    }
+
+    fn unfocused(self: &Rc<Self>) {
+        self.editor.save_pending();
+        let app = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(TRIM_DELAY, move || {
+            with(&app, |app| {
+                app.trim_timer.take();
+                trim_memory();
+            });
+        });
+        if let Some(old) = self.trim_timer.replace(Some(timer)) {
+            old.remove();
+        }
+    }
+
+    fn toast(&self, message: &str) {
+        self.toasts.add_toast(adw::Toast::builder().title(message).use_markup(false).build());
+    }
+
+    fn editing(&self) -> bool {
+        self.navigation.visible_page().is_some_and(|page| page == self.editor.page)
+    }
+
+    fn edit(&self, change: impl FnOnce(&Rc<Editor>)) {
+        if self.editing() {
+            change(&self.editor);
+        }
+    }
+
+    /// Changes the zoom of all notes, now and for the next start.
+    fn zoom(&self, percent: Option<i32>) {
+        let Some(percent) = percent.filter(|_| self.editing()) else { return };
+        self.show_zoom(percent);
+        if let Err(e) = self.settings.set_zoom(percent) {
+            self.toast(&format!("Couldn’t save zoom level: {e}"));
+        }
+    }
+
+    fn show_zoom(&self, percent: i32) {
+        self.editor.set_zoom(percent);
+        self.enable("zoom-in", settings::zoom_in(percent).is_some());
+        self.enable("zoom-out", settings::zoom_out(percent).is_some());
+    }
+
+    fn enable(&self, name: &str, enabled: bool) {
+        let action = self.window.lookup_action(name).and_downcast::<gio::SimpleAction>();
+        action.expect("added with the window").set_enabled(enabled);
+    }
+
+    fn show_editor(&self) {
+        if !self.editing() {
+            self.navigation.push(&self.editor.page);
+        }
+        self.editor.view.grab_focus();
+    }
+
+    fn new_note(self: &Rc<Self>) {
+        if let Err(e) = self.editor.save() {
+            return self.toast(&format!("Couldn’t save note: {e}"));
+        }
+        self.editor.open_new();
+        self.show_editor();
+    }
+
+    fn open(&self, note: &Note) {
+        match self.editor.open(&note.path) {
+            Ok(()) => self.show_editor(),
+            Err(e) => self.toast(&format!("Couldn’t open note: {e}")),
+        }
+    }
+
+    fn left_editor(self: &Rc<Self>) {
+        if let Err(e) = self.editor.save() {
+            // Return to the note rather than losing what was written.
+            self.toast(&format!("Couldn’t save note: {e}"));
+            self.show_editor();
+        }
+        self.list.refresh();
+    }
+
+    fn delete(self: &Rc<Self>, note: &Note) {
+        let (path, modified) = (note.path.clone(), note.modified);
+        let deleted = store::load(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| store::trash(&path).map(|()| text).map_err(|e| e.to_string()));
+        match deleted {
+            Ok(text) => {
+                // The editor must not write this note back.
+                self.editor.open_new();
+                let toast = adw::Toast::builder().title("Moved to trash").button_label("Undo").build();
+                let app = Rc::downgrade(self);
+                toast.connect_button_clicked(move |_| {
+                    with(&app, |app| {
+                        if let Err(e) = store::restore(&path, &text, modified) {
+                            app.toast(&format!("Couldn’t restore note: {e}"));
+                        }
+                        app.list.refresh();
+                    });
+                });
+                self.toasts.add_toast(toast);
+            }
+            Err(e) => self.toast(&format!("Couldn’t delete note: {e}")),
+        }
+        self.list.refresh();
+    }
+
+    fn close(self: &Rc<Self>) -> glib::Propagation {
+        let Err(e) = self.editor.save() else { return glib::Propagation::Proceed };
+        let dialog = adw::AlertDialog::new(
+            Some("Couldn’t Save Note"),
+            Some(&format!("{e}\n\nClosing now loses your latest changes.")),
+        );
+        dialog.add_responses(&[("keep", "_Keep Open"), ("discard", "_Close Without Saving")]);
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("keep"));
+        dialog.set_close_response("keep");
+        let app = Rc::downgrade(self);
+        dialog.connect_response(Some("discard"), move |_, _| {
+            with(&app, |app| {
+                app.editor.discard();
+                app.window.close();
+            });
+        });
+        dialog.present(Some(&self.window));
+        glib::Propagation::Stop
+    }
+}
+
+fn with(app: &Weak<App>, f: impl FnOnce(&Rc<App>)) {
+    if let Some(app) = app.upgrade() {
+        f(&app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn wait(ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Renders the window to a PNG if NOTES_SCREENSHOTS names a directory.
+    fn screenshot(app: &App, name: &str) {
+        let Some(dir) = std::env::var_os("NOTES_SCREENSHOTS") else { return };
+        wait(700);
+        let (width, height) = (app.window.width() as f64, app.window.height() as f64);
+        let snapshot = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(&app.window)).snapshot(&snapshot, width, height);
+        let texture = app.window.renderer().unwrap().render_texture(snapshot.to_node().unwrap(), None);
+        texture.save_to_png(Path::new(&dir).join(name)).unwrap();
+    }
+
+    /// Where the baselines of all monospace text on screen are.
+    fn baselines(node: &gtk::gsk::RenderNode, y: f32, found: &mut Vec<f32>) {
+        use gtk::gsk::*;
+        if let Some(text) = node.downcast_ref::<TextNode>() {
+            if text.font().describe().to_string().contains("Mono") {
+                found.push(y + text.offset().y());
+            }
+        } else if let Some(all) = node.downcast_ref::<ContainerNode>() {
+            (0..all.n_children()).for_each(|i| baselines(&all.child(i), y, found));
+        } else if let Some(moved) = node.downcast_ref::<TransformNode>() {
+            baselines(&moved.child(), y + moved.transform().to_translate().1, found);
+        } else if let Some(clip) = node.downcast_ref::<ClipNode>() {
+            baselines(&clip.child(), y, found);
+        } else if let Some(clip) = node.downcast_ref::<RoundedClipNode>() {
+            baselines(&clip.child(), y, found);
+        } else if let Some(faint) = node.downcast_ref::<OpacityNode>() {
+            baselines(&faint.child(), y, found);
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        files.iter().map(|f| fs::read_to_string(f).unwrap()).collect()
+    }
+
+    /// One test drives the whole UI, because GTK only works on one thread.
+    #[test]
+    fn interface() {
+        use_software_renderer();
+        // Keep test notes out of the real trash. Nothing else runs in parallel
+        // that reads this variable.
+        let data = glib::user_cache_dir().join(format!("notes-test-data-{}", std::process::id()));
+        unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+        if adw::init().is_err() {
+            eprintln!("no display, skipping the interface test");
+            return;
+        }
+        // On the same file system as the test's data folder, for the trash.
+        let dir = glib::user_cache_dir().join(format!("notes-test-{}", std::process::id()));
+        let store = Store::new(dir.clone());
+        editor::tests::run(store.clone());
+
+        let gtk_app = adw::Application::builder()
+            .application_id("xyz.kyta.NotebookTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        gtk_app.register(gio::Cancellable::NONE).unwrap();
+        let app = App::new(&gtk_app, store, Settings::new(data.join("config")));
+        app.window.present();
+        screenshot(&app, "empty.png");
+
+        // An empty new note leaves nothing behind.
+        app.new_note();
+        wait(50);
+        app.navigation.pop();
+        wait(400);
+        assert!(!dir.exists());
+
+        // Autosave without leaving the editor.
+        app.new_note();
+        app.editor.type_text("Groceries\n[] milk\neggs");
+        assert!(!dir.exists());
+        wait(700);
+        assert_eq!(files(&dir), ["# Groceries\n\nGroceries\n- [ ] milk\n- [ ] eggs\n"]);
+
+        // Losing focus saves at once, and coming back stops the cleanup.
+        app.editor.type_text("!");
+        app.unfocused();
+        assert_eq!(files(&dir), ["# Groceries\n\nGroceries\n- [ ] milk\n- [ ] eggs!\n"]);
+        assert!(app.trim_timer.borrow().is_some());
+        app.focused();
+        assert!(app.trim_timer.borrow().is_none());
+        app.navigation.pop();
+        wait(400);
+
+        // Closing right after typing saves at once.
+        app.new_note();
+        app.editor.type_text("Trip <plan> & *more*\nSome ");
+        app.editor.toggle_format(Format::Bold);
+        app.editor.type_text("bold");
+        app.editor.toggle_format(Format::Bold);
+        app.editor.type_text(", ");
+        app.editor.toggle_format(Format::Italic);
+        app.editor.type_text("italic");
+        app.editor.toggle_format(Format::Italic);
+        app.editor.type_text(" and ");
+        app.editor.toggle_format(Format::Underline);
+        app.editor.type_text("underlined");
+        app.editor.toggle_format(Format::Underline);
+        app.editor.type_text(" text.\n- a bullet\nanother\n\n1. first\nsecond\n\n[] todo\n");
+        app.editor.type_text("finished");
+        app.editor.toggle_check_at_cursor();
+        assert_eq!(app.close(), glib::Propagation::Proceed);
+        let second = files(&dir).into_iter().find(|f| f.contains("Trip")).unwrap();
+        assert_eq!(
+            second,
+            "# Trip <plan> & \\*more\\*\n\nTrip <plan> & \\*more\\*\nSome **bold**, *italic* and <u>underlined</u> text.\n\
+             - a bullet\n- another\n1. first\n2. second\n- [ ] todo\n- [x] finished\n"
+        );
+
+        wait(100);
+        app.editor.check_clicking();
+        app.editor.check_indents();
+        app.editor.check_gaps();
+
+        let manager = adw::StyleManager::default();
+        // Changes a real setting, so only on request and with a throwaway config.
+        if std::env::var_os("NOTES_TEST_LIVE_THEME").is_some() {
+            for (scheme, dark) in [("prefer-dark", true), ("default", false), ("prefer-dark", true)] {
+                std::process::Command::new("gsettings")
+                    .args(["set", "org.gnome.desktop.interface", "color-scheme", scheme])
+                    .status()
+                    .unwrap();
+                wait(500);
+                assert_eq!(manager.is_dark(), dark, "after switching to {scheme}");
+            }
+            println!("live theme switch works");
+        }
+        manager.set_color_scheme(adw::ColorScheme::ForceLight);
+        screenshot(&app, "editor-light.png");
+        let light = app.editor.view.color();
+        manager.set_color_scheme(adw::ColorScheme::ForceDark);
+        screenshot(&app, "editor-dark.png");
+        let dark = app.editor.view.color();
+        if !manager.is_high_contrast() {
+            assert_eq!(light, gtk::gdk::RGBA::parse("#3d3d3d").unwrap());
+            assert_eq!(dark, gtk::gdk::RGBA::parse("#deddda").unwrap());
+        }
+        manager.set_color_scheme(adw::ColorScheme::ForceLight);
+
+        // Changed text is repainted whole, but a blinking cursor is left alone.
+        app.editor.go_to_line(7);
+        wait(300);
+        let painted = app.editor.view.repaints();
+        wait(1500);
+        assert_eq!(app.editor.view.repaints(), painted);
+        app.editor.go_to_line(1);
+        app.editor.toggle_format(Format::Bold);
+        app.editor.toggle_format(Format::Bold);
+        wait(100);
+        assert_eq!(app.editor.view.repaints(), painted);
+        app.editor.check(6);
+        wait(500);
+        app.editor.check(6);
+        wait(500);
+        assert!(app.editor.view.repaints() > painted + 2);
+        app.editor.go_to_line(7);
+
+        // Focus mode, on a finished item between other lines.
+        let toggle_focus = || {
+            gio::prelude::ActionGroupExt::activate_action(&app.window, "focus-mode", None);
+        };
+        app.window.settings().set_gtk_enable_animations(true);
+        toggle_focus();
+        wait(500);
+        assert_eq!(app.editor.unfocused(), [0, 1, 2, 3, 4, 5, 6]);
+        screenshot(&app, "focus-light.png");
+        manager.set_color_scheme(adw::ColorScheme::ForceDark);
+        app.editor.go_to_line(1);
+        screenshot(&app, "focus-dark.png");
+        manager.set_color_scheme(adw::ColorScheme::ForceLight);
+        wait(500);
+        // Moving fades from line to line, even when interrupted.
+        app.editor.go_to_line(7);
+        let start = Instant::now();
+        while !app.editor.fading() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no fade");
+            wait(5);
+        }
+        app.editor.go_to_line(3);
+        wait(500);
+        assert!(!app.editor.fading());
+        assert_eq!(app.editor.unfocused(), [0, 1, 2, 4, 5, 6, 7]);
+        // Checking an unfocused item fades its line, but keeps it gray.
+        app.editor.check(6);
+        assert_eq!(app.editor.check_shades(), [1]);
+        assert_eq!(app.editor.unfocused(), [0, 1, 2, 4, 5, 6, 7]);
+        assert!(!app.editor.fading());
+        wait(500);
+        assert!(app.editor.check_shades().is_empty());
+        app.editor.check(6);
+        wait(500);
+        app.editor.go_to_line(7);
+        toggle_focus();
+        wait(500);
+        assert!(app.editor.unfocused().is_empty());
+
+        // Checking fades the text both ways, and can turn around midway.
+        app.editor.check(6);
+        app.editor.check(7);
+        assert_eq!(app.editor.check_shades().len(), 2);
+        let start = Instant::now();
+        while !app.editor.check_shades().iter().any(|shade| (3..8).contains(shade)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "no fade");
+            wait(5);
+        }
+        app.editor.check(6);
+        app.editor.check(7);
+        wait(500);
+        assert!(app.editor.check_shades().is_empty());
+        assert_eq!(app.editor.markdown(), second);
+
+        // Zoom has steps and limits, and leaves notes alone.
+        let zoom = |name: &str| gio::prelude::ActionGroupExt::activate_action(&app.window, name, None);
+        let enabled = |name: &str| app.window.is_action_enabled(name);
+        let before = files(&dir);
+        for (name, limit) in [("zoom-in", 300), ("zoom-out", 50)] {
+            for _ in 0..20 {
+                zoom(name);
+            }
+            assert_eq!((app.editor.zoom(), app.settings.zoom()), (limit, limit));
+            assert_eq!((enabled("zoom-in"), enabled("zoom-out")), (limit != 300, limit != 50));
+            wait(400);
+            app.editor.check_clicking();
+            app.editor.check_gaps();
+            assert!(app.editor.sees_cursor(), "at {limit} %");
+            screenshot(&app, &format!("zoom-{limit}.png"));
+        }
+        // Letters between two pixels can lose their tops.
+        for _ in 0..12 {
+            zoom("zoom-in");
+            wait(60);
+            let snapshot = gtk::Snapshot::new();
+            let (width, height) = (app.window.width() as f64, app.window.height() as f64);
+            gtk::WidgetPaintable::new(Some(&app.window)).snapshot(&snapshot, width, height);
+            let mut found = Vec::new();
+            baselines(&snapshot.to_node().unwrap(), 0.0, &mut found);
+            assert!(!found.is_empty());
+            assert!(found.iter().all(|y| y.fract().abs() < 0.01), "{found:?}");
+        }
+        zoom("zoom-reset");
+        assert_eq!(app.editor.zoom(), 100);
+        assert_eq!(app.editor.markdown(), second);
+        app.editor.save().unwrap();
+        assert_eq!(files(&dir), before);
+        app.window.set_default_size(420, 500);
+        app.editor.select(0, 1000);
+        screenshot(&app, "selected-narrow.png");
+        app.editor.select(1000, 1000);
+        app.window.set_default_size(720, 680);
+
+        manager.set_color_scheme(adw::ColorScheme::ForceDark);
+        app.navigation.pop();
+        wait(400);
+        screenshot(&app, "list-dark.png");
+        manager.set_color_scheme(adw::ColorScheme::ForceLight);
+        screenshot(&app, "list-light.png");
+        let row = app.list.rows.row_at_index(0).unwrap();
+        assert!((65..80).contains(&row.height()), "{}", row.height());
+        app.window.set_default_size(420, 500);
+        screenshot(&app, "list-narrow.png");
+        app.window.set_default_size(720, 680);
+        manager.set_color_scheme(adw::ColorScheme::Default);
+
+        // Reopening shows the same note and does not rewrite the file.
+        let row = app.list.rows.row_at_index(0).unwrap();
+        app.list.rows.emit_by_name::<()>("row-activated", &[&row]);
+        assert!(app.editing());
+        assert_eq!(app.editor.markdown(), second);
+        app.navigation.pop();
+        wait(400);
+
+        // A failed save keeps the text and the editor open.
+        fs::rename(&dir, dir.with_extension("away")).unwrap();
+        fs::write(&dir, "in the way").unwrap();
+        app.new_note();
+        app.editor.type_text("precious");
+        app.navigation.pop();
+        wait(400);
+        assert!(app.editing());
+        assert_eq!(app.editor.shown(), "precious");
+        assert_eq!(app.close(), glib::Propagation::Stop);
+        app.window.visible_dialog().expect("a warning").force_close();
+        fs::remove_file(&dir).unwrap();
+        fs::rename(dir.with_extension("away"), &dir).unwrap();
+        app.navigation.pop();
+        wait(400);
+        assert_eq!(files(&dir).len(), 3);
+
+        // Undoing a delete brings the note back.
+        let before = files(&dir);
+        let mut notes = Store::new(dir.clone()).list().unwrap().into_iter();
+        let note = notes.find(|n| n.title.contains("Trip")).unwrap();
+        app.delete(&note);
+        assert_eq!(files(&dir).len(), 2);
+        screenshot(&app, "deleted.png");
+        store::restore(&note.path, &second, note.modified).unwrap();
+        assert_eq!(files(&dir), before);
+
+        // New notes are named after their text once typing pauses, and not before.
+        let e = &app.editor;
+        let has = |text: &str| files(&dir).iter().any(|f| f == text);
+        app.new_note();
+        e.type_text("Gro");
+        wait(650);
+        assert_eq!(e.title(), "New Note");
+        assert!(has("Gro\n"));
+        e.type_text("cery");
+        wait(650);
+        assert_eq!(e.title(), "New Note");
+        wait(700);
+        assert_eq!(e.title(), "Grocery");
+        assert!(has("# Grocery\n\nGrocery\n"));
+        e.type_text(" list");
+        wait(1200);
+        assert_eq!(e.title(), "Grocery");
+        assert!(has("# Grocery\n\nGrocery list\n"));
+
+        // Renaming, or not.
+        let undo = || app.window.is_action_enabled("undo");
+        e.enter_title("  Shop & *more*  ");
+        assert!(!undo());
+        wait(100);
+        let entry = e.title_width();
+        assert!((200..400).contains(&entry), "{entry}");
+        screenshot(&app, "renaming.png");
+        e.confirm_title();
+        assert!(undo());
+        assert_eq!(e.title(), "Shop & *more*");
+        assert!(has("# Shop & \\*more\\*\n\nGrocery list\n"));
+        e.enter_title("other");
+        e.cancel_title();
+        e.enter_title(" ");
+        e.confirm_title();
+        assert_eq!(e.title(), "Shop & *more*");
+        e.enter_title(&"A very long title that does not fit ".repeat(4));
+        wait(100);
+        assert!(e.view.grab_focus());
+        wait(100);
+        assert!(e.title().starts_with("A very long"));
+        app.window.set_default_size(420, 500);
+        screenshot(&app, "long-title.png");
+        // Text can use the whole window, however large, and titles never do.
+        app.window.set_default_size(1200, 680);
+        wait(300);
+        assert!((700..=760).contains(&e.view.width()), "{}", e.view.width());
+        assert!(e.title_width() < 400);
+        screenshot(&app, "margins.png");
+        gio::prelude::ActionGroupExt::activate_action(&app.window, "wide", None);
+        wait(300);
+        assert_eq!(e.view.width(), app.window.width());
+        assert!(app.settings.wide());
+        screenshot(&app, "wide.png");
+        app.window.set_default_size(720, 680);
+
+        // Leaving early names a note too, and a name alone makes one.
+        app.new_note();
+        e.type_text("[] Short");
+        app.navigation.pop();
+        wait(400);
+        assert!(has("# Short\n\n- [ ] Short\n"));
+        app.new_note();
+        e.enter_title("Empty");
+        app.navigation.pop();
+        wait(400);
+        assert!(has("# Empty\n"));
+
+        // Files from elsewhere only change on request.
+        for (text, title, renamed) in [
+            ("first\nsecond\n", "first", "# New\n\nfirst\nsecond\n"),
+            ("# Old\ntext\n", "Old", "# New\ntext\n"),
+            ("---\na: b\n---\n", "---", "---\na: b\n---\n"),
+        ] {
+            let path = dir.join("foreign.md");
+            fs::write(&path, text).unwrap();
+            e.open(&path).unwrap();
+            app.show_editor();
+            assert_eq!(e.title(), title);
+            e.enter_title(title);
+            e.confirm_title();
+            e.save().unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            e.enter_title("New");
+            e.confirm_title();
+            assert_eq!(fs::read_to_string(&path).unwrap(), renamed);
+        }
+
+        // The next start uses the stored zoom.
+        app.settings.set_zoom(150).unwrap();
+        let next = App::new(&gtk_app, Store::new(dir.clone()), Settings::new(data.join("config")));
+        assert_eq!(next.editor.zoom(), 150);
+        assert_eq!(next.window.action_state("wide"), Some(true.to_variant()));
+        next.window.destroy();
+
+        app.window.destroy();
+        assert!(data.join("Trash/files").exists());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&data).unwrap();
+    }
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Notebook
+Comment=Write simple notes, stored as markdown
+Exec=notebook
+Icon=xyz.kyta.Notebook
+Terminal=false
+Categories=GTK;Utility;
+Keywords=note;markdown;checklist;todo;
+StartupNotify=true

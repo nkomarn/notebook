@@ -1,0 +1,1870 @@
+//! The note editor: a GtkTextView whose tags and line prefixes mirror markdown.
+//!
+//! What a line is (bullet, checkbox, ...) is decided by its visible prefix, so
+//! the buffer is the only state. `normalize` runs after every user action and
+//! repairs whatever the edit left behind: list continuation, numbering, tags.
+
+use crate::markdown::{self, Header, Kind, Line, Sources, Span, Style};
+use crate::settings::DEFAULT_ZOOM;
+use crate::store::{self, Store};
+use crate::view::NoteView;
+use adw::prelude::*;
+use gtk::{gdk, glib, graphene, pango};
+use std::borrow::Borrow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// Save at least this often while typing without a pause.
+const MAX_SAVE_DELAY: Duration = Duration::from_secs(5);
+/// How long to stop typing for a new note to get its title.
+const TITLE_DELAY: Duration = Duration::from_secs(1);
+const NEW_NOTE: &str = "New Note";
+/// Width of the title in characters. Leaves room beside it to drag the window.
+const TITLE_WIDTH: i32 = 36;
+/// The widest the text gets with margins, and the width where they start.
+const TEXT_WIDTH: i32 = 760;
+const MARGINS_FROM: i32 = 400;
+const MAX_HISTORY: usize = 200;
+/// Pixels at 100 % zoom.
+const LIST_INDENT: f64 = 24.0;
+/// From the left edge of a checkbox to its text.
+const CHECK_INDENT: f64 = 32.0;
+/// Text of finished items. Readable on both light and dark backgrounds.
+const DONE_COLOR: &str = "#808080";
+/// Text outside the focused lines. See-through, to be faint on any background.
+const UNFOCUSED_COLOR: gdk::RGBA = gdk::RGBA::new(0.5, 0.5, 0.5, 0.5);
+const UNFOCUSED_CHECK_OPACITY: f64 = 0.4;
+/// Shades that a line goes through when it gains or loses focus.
+const FADE_STEPS: usize = 10;
+/// In microseconds.
+const FADE_STEP_TIME: i64 = 18_000;
+/// Checkbox characters come from a fallback font that is taller than the text
+/// around them, so they are shrunk, and then spaced out until the text after
+/// them lines up with the checklist indent. Pango drops half the spacing at
+/// the start of a line.
+const CHECK_SCALE: f64 = 0.4;
+const CHECK_SPACING: f64 = 41.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    Bold,
+    Italic,
+    Underline,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum List {
+    Check,
+    Bullet,
+    Number,
+}
+
+struct Snapshot {
+    /// Shared with neighboring snapshots where the lines are the same.
+    lines: Vec<Rc<Line>>,
+    cursor: i32,
+}
+
+/// The tags for one shade on the way to `Tags::unfocused`.
+struct Fade {
+    plain: gtk::TextTag,
+    /// For finished items, which start from another color.
+    done: gtk::TextTag,
+}
+
+/// The tags for one shade between open and finished items.
+struct CheckFade {
+    focused: gtk::TextTag,
+    /// For grayed out lines, where only the strikethrough changes.
+    unfocused: gtk::TextTag,
+}
+
+struct Checking {
+    /// At the start of the line.
+    mark: gtk::TextMark,
+    /// From 0 for open to `FADE_STEPS` for finished.
+    shade: usize,
+}
+
+struct Tags {
+    bold: gtk::TextTag,
+    italic: gtk::TextTag,
+    underline: gtk::TextTag,
+    list: gtk::TextTag,
+    checklist: gtk::TextTag,
+    done: gtk::TextTag,
+    check_fades: Vec<CheckFade>,
+    fades: Vec<Fade>,
+    unfocused: gtk::TextTag,
+    check: gtk::TextTag,
+}
+
+pub struct Editor {
+    pub page: adw::NavigationPage,
+    pub view: NoteView,
+    clamp: adw::ClampScrollable,
+    buffer: gtk::TextBuffer,
+    tags: Tags,
+    format_buttons: Vec<(Format, gtk::ToggleButton)>,
+    list_buttons: Vec<(List, gtk::ToggleButton)>,
+    on_error: Box<dyn Fn(&str)>,
+    /// Whether to gray out all lines but the current one.
+    focus_mode: Cell<bool>,
+    /// Whether lines are fading for focus mode.
+    fading: Cell<bool>,
+    /// Checklist items whose text is fading after being checked or unchecked.
+    checking: RefCell<Vec<Checking>>,
+    zoom: Cell<i32>,
+    zoom_css: gtk::CssProvider,
+    /// Holds the scroll position while zooming.
+    top: gtk::TextMark,
+    /// Whether to follow the cursor, while a zoom is being laid out.
+    follow_cursor: Cell<Option<bool>>,
+    /// Frames shown since the last zoom.
+    zoom_frames: Cell<u32>,
+
+    store: Store,
+    path: RefCell<Option<PathBuf>>,
+    saved: RefCell<String>,
+    sources: RefCell<Sources>,
+    save_timer: RefCell<Option<glib::SourceId>>,
+    unsaved_since: Cell<Option<Instant>>,
+
+    title_stack: gtk::Stack,
+    title_button: gtk::Button,
+    title_label: gtk::Label,
+    title_entry: gtk::Entry,
+    header: RefCell<Option<Header>>,
+    /// Whether the note is new, and still to be named after its text.
+    auto_title: Cell<bool>,
+    title_timer: RefCell<Option<glib::SourceId>>,
+
+    history: RefCell<Vec<Snapshot>>,
+    position: Cell<usize>,
+
+    /// Style that the next typed character gets.
+    style: Cell<Style>,
+    /// Text of the insertion in progress or just finished.
+    inserting: Cell<bool>,
+    inserted: RefCell<String>,
+    /// Prefix text that the insertion in progress pushes out of place.
+    displaced: RefCell<String>,
+    /// Prefix characters to remove once the deletion in progress is done.
+    joining: Cell<i32>,
+    /// Numbers that lists may start with, other than 1.
+    starts: RefCell<HashSet<u32>>,
+    /// Set while this module edits the buffer itself.
+    busy: Cell<bool>,
+}
+
+/// How much of a fade has passed after this many steps, slower at both ends.
+fn eased(step: usize) -> f32 {
+    let t = step as f32 / FADE_STEPS as f32;
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix(a: gdk::RGBA, b: gdk::RGBA, part: f32) -> gdk::RGBA {
+    let mix = |a: f32, b: f32| a + (b - a) * part;
+    gdk::RGBA::new(
+        mix(a.red(), b.red()),
+        mix(a.green(), b.green()),
+        mix(a.blue(), b.blue()),
+        mix(a.alpha(), b.alpha()),
+    )
+}
+
+fn prefix(kind: Kind) -> String {
+    match kind {
+        Kind::Plain => String::new(),
+        Kind::Bullet => "• ".into(),
+        Kind::Number(n) => format!("{n}. "),
+        Kind::Check(false) => "☐ ".into(),
+        Kind::Check(true) => "☑ ".into(),
+    }
+}
+
+/// What a displayed line is, and how many characters its prefix takes.
+fn classify(text: &str, fenced: bool) -> (Kind, i32) {
+    if fenced {
+        return (Kind::Plain, 0);
+    }
+    for kind in [Kind::Bullet, Kind::Check(false), Kind::Check(true)] {
+        if text.starts_with(&prefix(kind)) {
+            return (kind, 2);
+        }
+    }
+    if let Some((n, len)) = markdown::number_prefix(text) {
+        return (Kind::Number(n), len as i32);
+    }
+    (Kind::Plain, 0)
+}
+
+impl Editor {
+    pub fn new(store: Store, on_error: impl Fn(&str) + 'static) -> Rc<Self> {
+        let buffer = gtk::TextBuffer::builder().enable_undo(false).build();
+        let tag = |tag: gtk::TextTag| {
+            buffer.tag_table().add(&tag);
+            tag
+        };
+        let tags = Tags {
+            list: tag(gtk::TextTag::builder().build()),
+            // Overrides `list`, so that boxes line up with plain text.
+            checklist: tag(gtk::TextTag::builder().left_margin(LIST_INDENT as i32).build()),
+            bold: tag(gtk::TextTag::builder().weight(700).build()),
+            italic: tag(gtk::TextTag::builder().style(pango::Style::Italic).build()),
+            underline: tag(gtk::TextTag::builder().underline(pango::Underline::Single).build()),
+            done: tag(gtk::TextTag::builder().strikethrough(true).foreground(DONE_COLOR).build()),
+            // After the other colors and before `check`, as later tags win.
+            check_fades: (1..FADE_STEPS)
+                .map(|_| CheckFade {
+                    focused: tag(gtk::TextTag::builder().strikethrough(true).build()),
+                    unfocused: tag(gtk::TextTag::builder().strikethrough(true).build()),
+                })
+                .collect(),
+            fades: (1..FADE_STEPS)
+                .map(|_| Fade {
+                    plain: tag(gtk::TextTag::builder().build()),
+                    done: tag(gtk::TextTag::builder().build()),
+                })
+                .collect(),
+            unfocused: tag(gtk::TextTag::builder().foreground_rgba(&UNFOCUSED_COLOR).build()),
+            check: tag(
+                gtk::TextTag::builder()
+                    // Invisible. Pango takes an alpha of zero as "not set".
+                    .foreground_rgba(&gdk::RGBA::BLACK.with_alpha(0.0001))
+                    .scale(CHECK_SCALE)
+                    .build(),
+            ),
+        };
+        let mut faint = vec![(tags.unfocused.clone(), UNFOCUSED_CHECK_OPACITY)];
+        for (i, fade) in tags.fades.iter().enumerate() {
+            let opacity = 1.0 - (1.0 - UNFOCUSED_CHECK_OPACITY) * f64::from(eased(i + 1));
+            faint.extend([(fade.plain.clone(), opacity), (fade.done.clone(), opacity)]);
+        }
+        let view = NoteView::new(&buffer, &tags.check, faint);
+        view.set_monospace(true);
+        view.set_wrap_mode(gtk::WrapMode::WordChar);
+        view.set_top_margin(18);
+        view.set_bottom_margin(48);
+        view.set_left_margin(LIST_INDENT as i32);
+        view.set_right_margin(24);
+        view.set_pixels_above_lines(4);
+        view.set_pixels_below_lines(4);
+        view.set_pixels_inside_wrap(2);
+        view.add_css_class("note");
+        view.update_property(&[gtk::accessible::Property::Label("Note")]);
+
+        let toolbar = gtk::Box::builder().halign(gtk::Align::Center).build();
+        toolbar.add_css_class("toolbar");
+        let button = |icon: &str, tooltip: &str| {
+            let button = gtk::ToggleButton::builder()
+                .icon_name(icon)
+                .tooltip_text(tooltip)
+                .focus_on_click(false)
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+            toolbar.append(&button);
+            button
+        };
+        let format_buttons = vec![
+            (Format::Bold, button("format-text-bold-symbolic", "Bold (Ctrl+B)")),
+            (Format::Italic, button("format-text-italic-symbolic", "Italic (Ctrl+I)")),
+            (Format::Underline, button("format-text-underline-symbolic", "Underline (Ctrl+U)")),
+        ];
+        toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        let list_buttons = vec![
+            (List::Check, button("checkbox-checked-symbolic", "Checklist")),
+            (List::Bullet, button("view-list-bullet-symbolic", "Bullet List")),
+            (List::Number, button("view-list-ordered-symbolic", "Numbered List")),
+        ];
+
+        toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        for (icon, tooltip, action) in [
+            ("zoom-out-symbolic", "Zoom Out (Ctrl+−)", "win.zoom-out"),
+            ("zoom-in-symbolic", "Zoom In (Ctrl++)", "win.zoom-in"),
+        ] {
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(tooltip)
+                .focus_on_click(false)
+                .action_name(action)
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+            toolbar.append(&button);
+        }
+
+        let wide = gtk::ToggleButton::builder()
+            .icon_name("format-justify-fill-symbolic")
+            .tooltip_text("Full Width")
+            .focus_on_click(false)
+            .action_name("win.wide")
+            .build();
+        wide.update_property(&[gtk::accessible::Property::Label("Full Width")]);
+        toolbar.append(&wide);
+        let focus = gtk::ToggleButton::builder()
+            .icon_name("find-location-symbolic")
+            .tooltip_text("Focus Mode (Ctrl+Shift+F)")
+            .focus_on_click(false)
+            .action_name("win.focus-mode")
+            .build();
+        focus.update_property(&[gtk::accessible::Property::Label("Focus Mode")]);
+        toolbar.append(&focus);
+
+        let zoom_css = gtk::CssProvider::new();
+        gtk::style_context_add_provider_for_display(
+            &view.display(),
+            &zoom_css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let top = buffer.create_mark(None, &buffer.start_iter(), true);
+
+        let clamp = adw::ClampScrollable::builder().child(&view).build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&clamp)
+            .build();
+        let layout = adw::ToolbarView::builder().content(&scroller).build();
+        let title_label = gtk::Label::builder()
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(TITLE_WIDTH)
+            .build();
+        title_label.add_css_class("heading");
+        let title_button = gtk::Button::builder()
+            .child(&title_label)
+            .tooltip_text("Rename")
+            .focus_on_click(false)
+            .build();
+        title_button.add_css_class("flat");
+        let title_entry = gtk::Entry::builder().max_width_chars(TITLE_WIDTH).build();
+        title_entry.update_property(&[gtk::accessible::Property::Label("Title")]);
+        let title_stack = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .halign(gtk::Align::Center)
+            .build();
+        title_stack.add_named(&title_button, Some("title"));
+        title_stack.add_named(&title_entry, Some("rename"));
+        layout.add_top_bar(&adw::HeaderBar::builder().title_widget(&title_stack).build());
+        layout.add_bottom_bar(&toolbar);
+        let page = adw::NavigationPage::builder().title(NEW_NOTE).tag("editor").child(&layout).build();
+
+        let editor = Rc::new(Self {
+            page,
+            view,
+            clamp,
+            buffer,
+            tags,
+            format_buttons,
+            list_buttons,
+            on_error: Box::new(on_error),
+            focus_mode: Cell::default(),
+            fading: Cell::default(),
+            checking: RefCell::default(),
+            zoom: Cell::default(),
+            zoom_css,
+            top,
+            follow_cursor: Cell::default(),
+            zoom_frames: Cell::default(),
+            store,
+            path: RefCell::default(),
+            saved: RefCell::default(),
+            sources: RefCell::default(),
+            save_timer: RefCell::default(),
+            unsaved_since: Cell::default(),
+            title_stack,
+            title_button,
+            title_label,
+            title_entry,
+            header: RefCell::default(),
+            auto_title: Cell::default(),
+            title_timer: RefCell::default(),
+            history: RefCell::default(),
+            position: Cell::default(),
+            style: Cell::default(),
+            inserting: Cell::default(),
+            inserted: RefCell::default(),
+            displaced: RefCell::default(),
+            joining: Cell::default(),
+            starts: RefCell::default(),
+            busy: Cell::default(),
+        });
+        editor.set_zoom(DEFAULT_ZOOM);
+        editor.set_wide(false);
+        editor.connect();
+        editor.show("");
+        editor
+    }
+
+    fn connect(self: &Rc<Self>) {
+        self.connect_title();
+        for (format, button) in &self.format_buttons {
+            let (this, format) = (Rc::downgrade(self), *format);
+            button.connect_clicked(move |_| with(&this, |e| e.toggle_format(format)));
+        }
+        for (list, button) in &self.list_buttons {
+            let (this, list) = (Rc::downgrade(self), *list);
+            button.connect_clicked(move |_| with(&this, |e| e.toggle_list(list)));
+        }
+
+        let this = Rc::downgrade(self);
+        self.buffer.connect_insert_text(move |_, at, text| {
+            with(&this, |e| {
+                if !e.busy.get() {
+                    e.inserting.set(true);
+                    e.displaced.replace(e.split_prefix(at, text));
+                }
+            });
+        });
+        let this = Rc::downgrade(self);
+        self.buffer.connect_local("insert-text", true, move |args| {
+            let (Ok(end), Ok(text)) = (args[1].get::<gtk::TextIter>(), args[2].get::<&str>())
+            else {
+                return None;
+            };
+            with(&this, |e| {
+                if e.inserting.replace(false) {
+                    e.after_insert(&end, text);
+                }
+            });
+            None
+        });
+        let this = Rc::downgrade(self);
+        self.buffer.connect_delete_range(move |_, start, end| {
+            with(&this, |e| {
+                if !e.busy.get() {
+                    e.joining.set(e.leftover_prefix(start, end));
+                }
+            });
+        });
+        let this = Rc::downgrade(self);
+        self.buffer.connect_local("delete-range", true, move |args| {
+            let start = args[1].get::<gtk::TextIter>().ok()?;
+            with(&this, |e| {
+                let count = e.joining.take();
+                if count > 0 {
+                    let (mut start, mut end) = (start, start);
+                    end.forward_chars(count);
+                    e.busy.set(true);
+                    e.buffer.delete(&mut start, &mut end);
+                    e.busy.set(false);
+                }
+            });
+            None
+        });
+        let this = Rc::downgrade(self);
+        self.buffer.connect_end_user_action(move |_| with(&this, |e| e.normalize()));
+        let this = Rc::downgrade(self);
+        self.buffer.connect_changed(move |_| {
+            with(&this, |e| {
+                if !e.busy.get() {
+                    e.schedule_save();
+                }
+            });
+        });
+        let this = Rc::downgrade(self);
+        self.buffer.connect_cursor_position_notify(move |_| {
+            with(&this, |e| {
+                if !e.inserting.get() && !e.busy.get() {
+                    e.cursor_moved();
+                }
+            });
+        });
+        let this = Rc::downgrade(self);
+        self.buffer.connect_has_selection_notify(move |_| {
+            with(&this, |e| {
+                if !e.busy.get() {
+                    e.sync_buttons();
+                    e.sync_focus();
+                }
+            });
+        });
+
+        // Backspace right after a list prefix removes the whole prefix.
+        let this = Rc::downgrade(self);
+        self.view.connect_backspace(move |view| {
+            with(&this, |e| {
+                if e.remove_prefix_at_cursor() {
+                    view.stop_signal_emission_by_name("backspace");
+                }
+            });
+        });
+
+        // Formatted pastes arrive in pieces, so start them after the prefix.
+        let this = Rc::downgrade(self);
+        self.view.connect_paste_clipboard(move |_| {
+            with(&this, |e| {
+                let mut at = e.cursor();
+                let (_, skip) = e.kinds()[at.line() as usize];
+                if !e.buffer.has_selection() && at.line_offset() < skip {
+                    at.set_line_offset(skip);
+                    e.buffer.place_cursor(&at);
+                }
+            });
+        });
+
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        click.connect_pressed(move |gesture, _, x, y| {
+            with(&this, |e| {
+                if let Some(line) = e.checkbox_at(x, y) {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    e.toggle_check(line);
+                }
+            });
+        });
+        self.view.add_controller(click);
+
+        let motion = gtk::EventControllerMotion::new();
+        let this = Rc::downgrade(self);
+        motion.connect_motion(move |_, x, y| {
+            with(&this, |e| {
+                let name = if e.checkbox_at(x, y).is_some() { "pointer" } else { "text" };
+                if e.view.cursor().and_then(|c| c.name()).as_deref() != Some(name) {
+                    e.view.set_cursor(gdk::Cursor::from_name(name, None).as_ref());
+                }
+            });
+        });
+        self.view.add_controller(motion);
+    }
+
+    // ---- Title ----
+
+    fn connect_title(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.title_button.connect_clicked(move |_| with(&this, |e| e.start_rename()));
+        let this = Rc::downgrade(self);
+        self.title_entry.connect_activate(move |_| {
+            with(&this, |e| {
+                e.rename();
+                e.view.grab_focus();
+            });
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            with(&this, |e| {
+                e.finish_rename(false);
+                e.view.grab_focus();
+            });
+            glib::Propagation::Stop
+        });
+        self.title_entry.add_controller(keys);
+        let focus = gtk::EventControllerFocus::new();
+        let this = Rc::downgrade(self);
+        focus.connect_leave(move |_| with(&this, |e| e.rename()));
+        self.title_entry.add_controller(focus);
+    }
+
+    /// Calls `f` whenever the user starts or stops editing the title.
+    pub fn connect_renaming(&self, f: impl Fn(bool) + 'static) {
+        self.title_stack.connect_visible_child_name_notify(move |stack| f(is_renaming(stack)));
+    }
+
+    fn start_rename(&self) {
+        let title = self.header.borrow().as_ref().map(|header| header.title.clone());
+        self.title_entry.set_text(&title.or_else(|| self.first_text()).unwrap_or_default());
+        self.title_stack.set_visible_child_name("rename");
+        self.title_entry.grab_focus();
+    }
+
+    fn rename(self: &Rc<Self>) {
+        if is_renaming(&self.title_stack) {
+            self.finish_rename(true);
+            self.autosave();
+        }
+    }
+
+    /// Goes back to showing the title, after changing it to what was entered
+    /// if `keep` is set.
+    fn finish_rename(&self, keep: bool) {
+        if !is_renaming(&self.title_stack) {
+            return;
+        }
+        self.title_stack.set_visible_child_name("title");
+        let text = self.title_entry.text();
+        let text = text.trim();
+        // Closing the entry untouched must not add a heading to a file.
+        let unchanged = !self.auto_title.get() && text == self.title_label.text();
+        if keep && !text.is_empty() && !unchanged {
+            self.set_title(text);
+        }
+    }
+
+    fn set_title(&self, title: &str) {
+        self.auto_title.set(false);
+        let header = Header::new(title, self.header.borrow().as_ref());
+        self.header.replace(Some(header));
+        self.show_title();
+    }
+
+    /// Names a new note after its text, once there is any.
+    fn fix_title(&self) {
+        if self.auto_title.get()
+            && let Some(title) = self.first_text()
+        {
+            self.set_title(&title);
+        }
+    }
+
+    fn first_text(&self) -> Option<String> {
+        self.lines().iter().find_map(markdown::title_from)
+    }
+
+    fn show_title(&self) {
+        let title = match &*self.header.borrow() {
+            Some(header) => Some(header.title.clone()),
+            None if self.auto_title.get() => None,
+            None => self.first_text(),
+        };
+        let title = title.unwrap_or_else(|| NEW_NOTE.into());
+        self.title_label.set_text(&title);
+        self.page.set_title(&title);
+    }
+
+    // ---- Fades ----
+
+    fn animated(&self) -> bool {
+        // Hidden views show no frames to animate.
+        self.view.is_mapped() && self.view.settings().is_gtk_enable_animations()
+    }
+
+    /// Calls `step` on every frame with the number of steps to take, until it
+    /// returns true.
+    fn animate(self: &Rc<Self>, step: impl Fn(&Self, usize) -> bool + 'static) {
+        let last = Cell::new(self.view.frame_clock().map_or(0, |clock| clock.frame_time()));
+        let this = Rc::downgrade(self);
+        self.view.add_tick_callback(move |_, clock| {
+            let Some(e) = this.upgrade() else { return glib::ControlFlow::Break };
+            let steps = (clock.frame_time() - last.get()) / FADE_STEP_TIME;
+            last.set(last.get() + steps * FADE_STEP_TIME);
+            if step(&e, steps.clamp(0, FADE_STEPS as i64) as usize) {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    /// Fades the text of a checklist item that was just checked or unchecked.
+    fn fade_check(self: &Rc<Self>, line: i32, done: bool) {
+        if !self.animated() {
+            return;
+        }
+        let start = self.line_start(line);
+        let running = {
+            let mut checking = self.checking.borrow_mut();
+            let running = !checking.is_empty();
+            // An item that is still fading just turns around.
+            if !checking.iter().any(|c| self.buffer.iter_at_mark(&c.mark).line() == line) {
+                let mark = self.buffer.create_mark(None, &start, true);
+                checking.push(Checking { mark, shade: if done { 0 } else { FADE_STEPS } });
+            }
+            running
+        };
+        if !running {
+            self.color_check_fades();
+            self.animate(Self::step_checks);
+        }
+        // The text has its final look already, so cover that before it shows.
+        self.step_checks(1);
+    }
+
+    /// Moves the text of each item in `checking` closer to its final look.
+    /// Returns whether all are done.
+    fn step_checks(&self, steps: usize) -> bool {
+        let mut checking = self.checking.borrow_mut();
+        let fades = &self.tags.check_fades;
+        checking.retain_mut(|item| {
+            let start = self.buffer.iter_at_mark(&item.mark);
+            let end = self.line_end(start.line());
+            let done = start.char() == '☑' && start.has_tag(&self.tags.check);
+            let target = if done { FADE_STEPS } else { 0 };
+            let next = target.clamp(item.shade.saturating_sub(steps), item.shade + steps);
+            let at = |shade: usize| fades.get(shade.checked_sub(1)?);
+            if let Some(old) = at(item.shade) {
+                self.buffer.remove_tag(&old.focused, &start, &end);
+                self.buffer.remove_tag(&old.unfocused, &start, &end);
+            }
+            item.shade = next;
+            if next == target {
+                self.buffer.delete_mark(&item.mark);
+                return false;
+            }
+            if let Some(new) = at(next) {
+                let unfocused = start.has_tag(&self.tags.unfocused);
+                let tag = if unfocused { &new.unfocused } else { &new.focused };
+                // Not on the prefix, which is never struck through.
+                let mut content = start;
+                content.forward_chars(2);
+                if content < end {
+                    self.buffer.apply_tag(tag, &content, &end);
+                }
+            }
+            true
+        });
+        if checking.is_empty() {
+            // Edits midway can leave parts behind.
+            let (start, end) = self.buffer.bounds();
+            for fade in fades {
+                self.buffer.remove_tag(&fade.focused, &start, &end);
+                self.buffer.remove_tag(&fade.unfocused, &start, &end);
+            }
+        }
+        checking.is_empty()
+    }
+
+    fn color_check_fades(&self) {
+        let done = gdk::RGBA::parse(DONE_COLOR).expect("a valid color");
+        for (i, fade) in self.tags.check_fades.iter().enumerate() {
+            let part = eased(i + 1);
+            let line = |color: gdk::RGBA| color.with_alpha(color.alpha() * part);
+            fade.focused.set_foreground_rgba(Some(&mix(self.view.color(), done, part)));
+            fade.focused.set_strikethrough_rgba(Some(&line(done)));
+            fade.unfocused.set_strikethrough_rgba(Some(&line(UNFOCUSED_COLOR)));
+        }
+    }
+
+    // ---- Focus mode ----
+
+    pub fn set_focus_mode(self: &Rc<Self>, on: bool) {
+        self.focus_mode.set(on);
+        self.sync_focus();
+    }
+
+    /// Fades the lines without the cursor or selection to gray, in focus mode,
+    /// and all others back.
+    fn sync_focus(self: &Rc<Self>) {
+        if !self.animated() {
+            self.step_focus(FADE_STEPS);
+            return;
+        }
+        // Repairs partly tagged lines, and tells if any need to change.
+        if self.step_focus(0) || self.fading.replace(true) {
+            return;
+        }
+        self.color_fades();
+        self.animate(|e, steps| {
+            let settled = e.step_focus(steps);
+            e.fading.set(!settled);
+            settled
+        });
+    }
+
+    /// Moves every line up to this many steps closer to its final shade. The
+    /// tags hold the state, so edits and further moves can happen midway.
+    /// Returns whether all lines are done.
+    fn step_focus(&self, steps: usize) -> bool {
+        let (start, end) =
+            self.buffer.selection_bounds().unwrap_or_else(|| (self.cursor(), self.cursor()));
+        let focused = start.line()..=end.line();
+        let mut settled = true;
+        for line in 0..self.buffer.line_count() {
+            let start = self.line_start(line);
+            let mut end = start;
+            end.forward_line();
+            if start == end {
+                continue;
+            }
+            let shade = self.shade(&start);
+            let target =
+                if self.focus_mode.get() && !focused.contains(&line) { FADE_STEPS } else { 0 };
+            let next = target.clamp(shade.saturating_sub(steps), shade + steps);
+            settled &= next == target;
+            if next != shade {
+                if let Some(old) = self.fade(shade) {
+                    self.buffer.remove_tag(&old.plain, &start, &end);
+                    self.buffer.remove_tag(&old.done, &start, &end);
+                }
+                if let Some(new) = self.fade(next) {
+                    let done = start.char() == '☑' && start.has_tag(&self.tags.check);
+                    let tag = if done { &new.done } else { &new.plain };
+                    self.buffer.apply_tag(tag, &start, &end);
+                }
+            }
+            // Without steps, check every line, as edits can leave parts behind.
+            if next != shade || steps == 0 {
+                self.set_tag(&self.tags.unfocused, &start, &end, next == FADE_STEPS);
+            }
+        }
+        if settled && self.fading.get() {
+            // Lines joined midway may have several shades.
+            let (start, end) = self.buffer.bounds();
+            for fade in &self.tags.fades {
+                self.buffer.remove_tag(&fade.plain, &start, &end);
+                self.buffer.remove_tag(&fade.done, &start, &end);
+            }
+        }
+        settled
+    }
+
+    /// How far a line is faded, from 0 to `FADE_STEPS`.
+    fn shade(&self, at: &gtk::TextIter) -> usize {
+        if at.has_tag(&self.tags.unfocused) {
+            return FADE_STEPS;
+        }
+        // Long notes have many lines, so only look for shades if there are any.
+        if !self.fading.get() {
+            return 0;
+        }
+        let shown = |fade: &Fade| at.has_tag(&fade.plain) || at.has_tag(&fade.done);
+        self.tags.fades.iter().position(shown).map_or(0, |i| i + 1)
+    }
+
+    /// The tags for a shade, except for the first and last, which have none.
+    fn fade(&self, shade: usize) -> Option<&Fade> {
+        self.tags.fades.get(shade.checked_sub(1)?)
+    }
+
+    /// Mixes the shades between the current text colors and the unfocused one.
+    fn color_fades(&self) {
+        let done = gdk::RGBA::parse(DONE_COLOR).expect("a valid color");
+        for (i, fade) in self.tags.fades.iter().enumerate() {
+            let part = eased(i + 1);
+            fade.plain.set_foreground_rgba(Some(&mix(self.view.color(), UNFOCUSED_COLOR, part)));
+            fade.done.set_foreground_rgba(Some(&mix(done, UNFOCUSED_COLOR, part)));
+        }
+    }
+
+    /// Lets text fill the window, or keeps margins beside it in large ones.
+    pub fn set_wide(&self, wide: bool) {
+        self.clamp.set_maximum_size(if wide { i32::MAX } else { TEXT_WIDTH });
+        self.clamp.set_tightening_threshold(if wide { i32::MAX } else { MARGINS_FROM });
+    }
+
+    // ---- Zoom ----
+
+    pub fn zoom(&self) -> i32 {
+        self.zoom.get()
+    }
+
+    /// Resizes everything in the note, to this many percent of the normal size.
+    pub fn set_zoom(self: &Rc<Self>, percent: i32) {
+        if self.zoom.replace(percent) == percent {
+            return;
+        }
+        // Keep the cursor in view, or else what was being read. Positions are
+        // unreliable until the last zoom is laid out, so decide once for
+        // several quick steps.
+        let follow_cursor = self.follow_cursor.get().unwrap_or_else(|| {
+            let this = Rc::downgrade(self);
+            self.view.add_tick_callback(move |_, _| {
+                this.upgrade().map_or(glib::ControlFlow::Break, |e| e.settle_zoom())
+            });
+            let top = self.view.line_at_y(self.view.visible_rect().y()).0;
+            self.buffer.move_mark(&self.top, &top);
+            self.cursor_visible()
+        });
+        self.follow_cursor.set(Some(follow_cursor));
+        self.zoom_frames.set(0);
+
+        let scale = f64::from(percent) / 100.0;
+        let pixels = |size: f64| (size * scale).round() as i32;
+        self.zoom_css.load_from_string(&format!("textview.note {{ font-size: {percent}%; }}"));
+        self.tags.list.set_left_margin(LIST_INDENT as i32 + pixels(LIST_INDENT));
+        self.tags.list.set_indent(-pixels(LIST_INDENT));
+        self.tags.checklist.set_indent(-pixels(CHECK_INDENT));
+        self.tags.check.set_letter_spacing(pixels(CHECK_SPACING) * pango::SCALE);
+        self.view.set_scale(scale as f32);
+
+    }
+
+    /// Scrolls back into place once the new font size has taken effect, which
+    /// is a frame after it was set.
+    fn settle_zoom(&self) -> glib::ControlFlow {
+        let frames = self.zoom_frames.get() + 1;
+        self.zoom_frames.set(frames);
+        if frames < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        if self.follow_cursor.get() == Some(true) {
+            self.view.scroll_to_mark(&self.buffer.get_insert(), 0.05, false, 0.0, 0.0);
+        } else {
+            self.view.scroll_to_mark(&self.top, 0.0, true, 0.0, 0.0);
+        }
+        if frames < 4 {
+            return glib::ControlFlow::Continue;
+        }
+        self.follow_cursor.set(None);
+        glib::ControlFlow::Break
+    }
+
+    fn cursor_visible(&self) -> bool {
+        let visible = self.view.visible_rect();
+        let cursor = self.view.iter_location(&self.cursor());
+        cursor.y() < visible.y() + visible.height() && cursor.y() + cursor.height() > visible.y()
+    }
+
+    // ---- Opening and saving ----
+
+    pub fn open(self: &Rc<Self>, path: &Path) -> io::Result<()> {
+        let text = store::load(path)?;
+        self.path.replace(Some(path.to_path_buf()));
+        self.show(&text);
+        Ok(())
+    }
+
+    pub fn open_new(self: &Rc<Self>) {
+        self.path.replace(None);
+        self.show("");
+    }
+
+    fn show(self: &Rc<Self>, text: &str) {
+        self.finish_rename(false);
+        self.cancel_timer();
+        self.cancel_title_timer();
+        let (header, body) = markdown::split_header(text);
+        self.auto_title.set(self.path.borrow().is_none() && text.is_empty());
+        // A heading above front matter would break it, so leave such files be.
+        let fixed = header.is_none() && body.starts_with("---\n");
+        self.title_button.set_can_target(!fixed);
+        self.title_button.set_focusable(!fixed);
+        self.header.replace(header);
+        let (lines, sources) = markdown::parse(&body);
+        self.sources.replace(sources);
+        self.set_lines(&lines, 0);
+        let lines: Vec<_> = self.lines().into_iter().map(Rc::new).collect();
+        // Compare against our own rendering, so that merely opening a note
+        // never rewrites it.
+        self.saved.replace(self.file_text(&lines));
+        self.history.replace(vec![Snapshot { lines, cursor: 0 }]);
+        self.position.set(0);
+        self.show_title();
+        self.cursor_moved();
+    }
+
+    fn file_text(&self, lines: &[Rc<Line>]) -> String {
+        let body = markdown::serialize(lines, &self.sources.borrow());
+        markdown::join_header(self.header.borrow().as_ref(), &body)
+    }
+
+    /// Settles the title and writes the note if it changed.
+    pub fn save(&self) -> io::Result<()> {
+        self.finish_rename(true);
+        self.cancel_title_timer();
+        self.fix_title();
+        self.write()
+    }
+
+    /// Writes the note if it changed. On failure it stays marked as unsaved.
+    fn write(&self) -> io::Result<()> {
+        self.cancel_timer();
+        self.commit();
+        let text = self.file_text(&self.history.borrow()[self.position.get()].lines);
+        if text == *self.saved.borrow() {
+            return Ok(());
+        }
+        let path = self.path.borrow().clone();
+        match path {
+            Some(path) => store::save(&path, &text)?,
+            None => {
+                let path = self.store.create(&text)?;
+                self.path.replace(Some(path));
+            }
+        }
+        self.saved.replace(text);
+        Ok(())
+    }
+
+    /// Saves without waiting for the timer, if there is anything to save.
+    pub fn save_pending(self: &Rc<Self>) {
+        if self.unsaved_since.get().is_some() || self.title_timer.borrow().is_some() {
+            self.report(self.save());
+        }
+    }
+
+    fn autosave(self: &Rc<Self>) {
+        self.report(self.write());
+    }
+
+    fn report(&self, saved: io::Result<()>) {
+        if let Err(error) = saved {
+            (self.on_error)(&format!("Couldn’t save note: {error}"));
+        }
+    }
+
+    /// Forgets unsaved changes; used when the user chooses to discard them.
+    pub fn discard(self: &Rc<Self>) {
+        self.open_new();
+    }
+
+    fn cancel_title_timer(&self) {
+        if let Some(timer) = self.title_timer.take() {
+            timer.remove();
+        }
+    }
+
+    fn cancel_timer(&self) {
+        if let Some(timer) = self.save_timer.take() {
+            timer.remove();
+        }
+        self.unsaved_since.set(None);
+    }
+
+    fn schedule_save(self: &Rc<Self>) {
+        let since = self.unsaved_since.get().unwrap_or_else(Instant::now);
+        self.unsaved_since.set(Some(since));
+        if let Some(timer) = self.save_timer.take() {
+            timer.remove();
+        }
+        let delay = SAVE_DELAY.min(MAX_SAVE_DELAY.saturating_sub(since.elapsed()));
+        let this = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(delay, move || {
+            with(&this, |e| {
+                e.save_timer.take();
+                e.autosave();
+            });
+        });
+        self.save_timer.replace(Some(timer));
+
+        self.cancel_title_timer();
+        if self.auto_title.get() {
+            let this = Rc::downgrade(self);
+            let timer = glib::timeout_add_local_once(TITLE_DELAY, move || {
+                with(&this, |e| {
+                    e.title_timer.take();
+                    e.fix_title();
+                    e.autosave();
+                });
+            });
+            self.title_timer.replace(Some(timer));
+        }
+    }
+
+    // ---- Buffer <-> lines ----
+
+    fn line_start(&self, line: i32) -> gtk::TextIter {
+        self.buffer.iter_at_line(line).unwrap_or_else(|| self.buffer.end_iter())
+    }
+
+    fn line_end(&self, line: i32) -> gtk::TextIter {
+        let mut end = self.line_start(line);
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        end
+    }
+
+    fn line_text(&self, line: i32) -> String {
+        self.buffer.text(&self.line_start(line), &self.line_end(line), true).into()
+    }
+
+    /// Kind and prefix length of every line.
+    fn kinds(&self) -> Vec<(Kind, i32)> {
+        let texts: Vec<String> =
+            (0..self.buffer.line_count()).map(|line| self.line_text(line)).collect();
+        let fenced = markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        texts.iter().zip(fenced).map(|(t, f)| classify(t, f)).collect()
+    }
+
+    fn style_at(&self, at: &gtk::TextIter) -> Style {
+        Style {
+            bold: at.has_tag(&self.tags.bold),
+            italic: at.has_tag(&self.tags.italic),
+            underline: at.has_tag(&self.tags.underline),
+        }
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for (i, (kind, skip)) in self.kinds().into_iter().enumerate() {
+            let mut at = self.line_start(i as i32);
+            at.forward_chars(skip);
+            let end = self.line_end(i as i32);
+            let mut spans: Vec<Span> = Vec::new();
+            while at < end {
+                let style = self.style_at(&at);
+                let mut next = at;
+                next.forward_to_tag_toggle(None::<&gtk::TextTag>);
+                if next > end {
+                    next = end;
+                }
+                let text = self.buffer.text(&at, &next, true);
+                match spans.last_mut() {
+                    Some(span) if span.style == style => span.text.push_str(&text),
+                    _ => spans.push(Span { text: text.into(), style }),
+                }
+                at = next;
+            }
+            lines.push(Line { kind, spans });
+        }
+        lines
+    }
+
+    fn set_lines(self: &Rc<Self>, lines: &[impl Borrow<Line>], cursor: i32) {
+        for item in self.checking.take() {
+            self.buffer.delete_mark(&item.mark);
+        }
+        self.busy.set(true);
+        self.buffer.set_text("");
+        let mut end = self.buffer.end_iter();
+        for (i, line) in lines.iter().map(Borrow::borrow).enumerate() {
+            if i > 0 {
+                self.buffer.insert(&mut end, "\n");
+            }
+            self.buffer.insert(&mut end, &prefix(line.kind));
+            for span in &line.spans {
+                let start = end.offset();
+                self.buffer.insert(&mut end, &span.text);
+                self.apply_style(&self.buffer.iter_at_offset(start), &end, span.style);
+            }
+        }
+        self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
+        self.busy.set(false);
+        // Lists keep the numbers they were loaded with.
+        self.starts.replace(lines.iter().map(Borrow::borrow).filter_map(number).collect());
+        self.normalize();
+        // All text is new, so there is nothing to fade from.
+        self.step_focus(FADE_STEPS);
+    }
+
+    fn set_tag(&self, tag: &gtk::TextTag, start: &gtk::TextIter, end: &gtk::TextIter, on: bool) {
+        // Only touch tags that are wrong: every change re-lays out the line.
+        let mut toggle = *start;
+        let uniform = !toggle.forward_to_tag_toggle(Some(tag)) || toggle >= *end;
+        if start == end || (uniform && start.has_tag(tag) == on) {
+            return;
+        }
+        if on {
+            self.buffer.apply_tag(tag, start, end);
+        } else {
+            self.buffer.remove_tag(tag, start, end);
+        }
+    }
+
+    fn apply_style(&self, start: &gtk::TextIter, end: &gtk::TextIter, style: Style) {
+        self.set_tag(&self.tags.bold, start, end, style.bold);
+        self.set_tag(&self.tags.italic, start, end, style.italic);
+        self.set_tag(&self.tags.underline, start, end, style.underline);
+    }
+
+    // ---- Reacting to edits ----
+
+    /// The part of a list prefix that text inserted here would push away.
+    /// Breaking the line in front of a prefix is fine, though.
+    fn split_prefix(&self, at: &gtk::TextIter, text: &str) -> String {
+        let (_, skip) = self.kinds()[at.line() as usize];
+        let offset = at.line_offset();
+        if offset >= skip || (offset == 0 && text.contains('\n')) {
+            return String::new();
+        }
+        let mut end = *at;
+        end.forward_chars(skip - offset);
+        self.buffer.text(at, &end, true).into()
+    }
+
+    fn after_insert(&self, end: &gtk::TextIter, text: &str) {
+        let mut start = *end;
+        start.backward_chars(text.chars().count() as i32);
+        self.apply_style(&start, end, self.style.get());
+        if text.contains('\n') {
+            let pasted = text.lines().filter_map(|l| markdown::number_prefix(l)).map(|(n, _)| n);
+            self.starts.borrow_mut().extend(pasted);
+        }
+        self.inserted.replace(text.to_string());
+
+        // Move the rest of a split prefix back in front of the new text.
+        let displaced = self.displaced.take();
+        if !displaced.is_empty() {
+            let at = start.offset();
+            let (mut from, mut to) = (*end, *end);
+            to.forward_chars(displaced.chars().count() as i32);
+            self.busy.set(true);
+            self.buffer.delete(&mut from, &mut to);
+            let mut start = self.buffer.iter_at_offset(at);
+            self.buffer.insert(&mut start, &displaced);
+            self.apply_style(&self.buffer.iter_at_offset(at), &start, Style::default());
+            self.busy.set(false);
+        }
+    }
+
+    /// How much of a list prefix is left mid-line after this range is deleted.
+    /// Joining a list item to the previous line should drop its prefix.
+    fn leftover_prefix(&self, start: &gtk::TextIter, end: &gtk::TextIter) -> i32 {
+        if start.line() == end.line() || start.line_offset() == 0 {
+            return 0;
+        }
+        let (_, skip) = self.kinds()[end.line() as usize];
+        (skip - end.line_offset()).max(0)
+    }
+
+    fn cursor(&self) -> gtk::TextIter {
+        self.buffer.iter_at_mark(&self.buffer.get_insert())
+    }
+
+    fn cursor_moved(self: &Rc<Self>) {
+        let mut at = self.cursor();
+        let (_, skip) = self.kinds()[at.line() as usize];
+        if at.line_offset() > skip {
+            at.backward_char();
+        }
+        self.style.set(self.style_at(&at));
+        self.sync_buttons();
+        self.sync_focus();
+    }
+
+    fn sync_buttons(&self) {
+        let style = self.selection_style().unwrap_or(self.style.get());
+        for (format, button) in &self.format_buttons {
+            button.set_active(match format {
+                Format::Bold => style.bold,
+                Format::Italic => style.italic,
+                Format::Underline => style.underline,
+            });
+        }
+        let (kind, _) = self.kinds()[self.cursor().line() as usize];
+        for (list, button) in &self.list_buttons {
+            button.set_active(list.matches(kind));
+        }
+    }
+
+    /// Repairs the buffer after an edit. Runs once per user action.
+    fn normalize(self: &Rc<Self>) {
+        if self.busy.replace(true) {
+            return;
+        }
+        let inserted = self.inserted.take();
+        if inserted.contains('\n') {
+            self.fix_title();
+        }
+        if inserted == "\n" {
+            self.continue_list();
+        } else if inserted == " " {
+            self.start_list();
+        }
+        self.renumber();
+        for (i, (kind, skip)) in self.kinds().into_iter().enumerate() {
+            let (start, end) = (self.line_start(i as i32), self.line_end(i as i32));
+            // Include the line break, so that empty lines get the right height.
+            let mut whole = end;
+            whole.forward_char();
+            let mut content = start;
+            content.forward_chars(skip);
+            let mut check = start;
+            if matches!(kind, Kind::Check(_)) {
+                check.forward_char();
+            }
+            self.set_tag(&self.tags.check, &start, &check, true);
+            self.set_tag(&self.tags.check, &check, &whole, false);
+            self.set_tag(&self.tags.list, &start, &whole, skip > 0);
+            self.set_tag(&self.tags.checklist, &start, &whole, matches!(kind, Kind::Check(_)));
+            self.set_tag(&self.tags.done, &start, &content, false);
+            self.set_tag(&self.tags.done, &content, &end, kind == Kind::Check(true));
+        }
+        self.busy.set(false);
+        self.sync_buttons();
+        self.sync_focus();
+    }
+
+    /// After Enter: give the new line a prefix, or end the list if the item
+    /// was left empty.
+    fn continue_list(&self) {
+        let line = self.cursor().line();
+        if line == 0 {
+            return;
+        }
+        let kinds = self.kinds();
+        let (kind, skip) = kinds[line as usize - 1];
+        if skip == 0 || kinds[line as usize].1 > 0 {
+            return;
+        }
+        let empty = self.line_text(line - 1).chars().count() as i32 == skip;
+        if empty && self.line_text(line).is_empty() {
+            self.buffer.delete(&mut self.line_start(line - 1), &mut self.line_start(line));
+            return;
+        }
+        let next = match kind {
+            Kind::Number(n) => Kind::Number(n.saturating_add(1)),
+            Kind::Check(_) => Kind::Check(false),
+            kind => kind,
+        };
+        self.buffer.insert(&mut self.line_start(line), &prefix(next));
+    }
+
+    /// After a space: turn a typed "- ", "[] " or "1. " into a list.
+    fn start_list(&self) {
+        let cursor = self.cursor();
+        let line = cursor.line();
+        let typed: String = self.buffer.text(&self.line_start(line), &cursor, true).into();
+        let kind = match typed.as_str() {
+            "- " | "* " | "+ " => Kind::Bullet,
+            "[] " | "[ ] " | "• [] " | "• [ ] " => Kind::Check(false),
+            "[x] " | "• [x] " => Kind::Check(true),
+            _ => {
+                if let Some((n, len)) = markdown::number_prefix(&typed)
+                    && len == typed.len()
+                {
+                    self.starts.borrow_mut().insert(n);
+                }
+                return;
+            }
+        };
+        let texts: Vec<String> = (0..self.buffer.line_count()).map(|l| self.line_text(l)).collect();
+        if markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>())[line as usize] {
+            return;
+        }
+        // One undo brings back the literal text.
+        self.commit();
+        let mut start = self.line_start(line);
+        self.buffer.delete(&mut start, &mut self.cursor());
+        self.buffer.insert(&mut start, &prefix(kind));
+    }
+
+    fn renumber(&self) {
+        let mut previous = None;
+        let mut starts = HashSet::new();
+        for (line, (kind, skip)) in self.kinds().into_iter().enumerate() {
+            let Kind::Number(n) = kind else {
+                previous = None;
+                continue;
+            };
+            let wanted = match previous {
+                Some(p) => p + 1,
+                None if self.starts.borrow().contains(&n) => n,
+                None => 1,
+            };
+            if previous.is_none() {
+                starts.insert(wanted);
+            }
+            previous = Some(wanted);
+            if n != wanted {
+                self.set_prefix(line as i32, skip, Kind::Number(wanted));
+            }
+        }
+        self.starts.replace(starts);
+    }
+
+    fn set_prefix(&self, line: i32, skip: i32, kind: Kind) {
+        let mut start = self.line_start(line);
+        let mut end = start;
+        end.forward_chars(skip);
+        self.buffer.delete(&mut start, &mut end);
+        self.buffer.insert(&mut start, &prefix(kind));
+        // Inserted text can pick up styling from the text around it.
+        self.apply_style(&self.line_start(line), &start, Style::default());
+    }
+
+    fn remove_prefix_at_cursor(self: &Rc<Self>) -> bool {
+        let cursor = self.cursor();
+        let (_, skip) = self.kinds()[cursor.line() as usize];
+        let offset = cursor.line_offset();
+        if self.buffer.has_selection() || offset == 0 || offset > skip {
+            return false;
+        }
+        self.edit(|| self.set_prefix(cursor.line(), skip, Kind::Plain));
+        true
+    }
+
+    // ---- Commands ----
+
+    /// Runs a programmatic change as one undo step.
+    fn edit(self: &Rc<Self>, change: impl FnOnce()) {
+        self.commit();
+        self.busy.set(true);
+        change();
+        self.busy.set(false);
+        self.normalize();
+        self.commit();
+        self.schedule_save();
+    }
+
+    /// The style shared by all selected text, or None without a selection.
+    fn selection_style(&self) -> Option<Style> {
+        let (start, end) = self.buffer.selection_bounds()?;
+        let kinds = self.kinds();
+        let mut all: Option<Style> = None;
+        let mut at = start;
+        while at < end {
+            if at.line_offset() >= kinds[at.line() as usize].1 && !at.ends_line() {
+                let style = self.style_at(&at);
+                let shared = all.unwrap_or(style);
+                all = Some(Style {
+                    bold: shared.bold && style.bold,
+                    italic: shared.italic && style.italic,
+                    underline: shared.underline && style.underline,
+                });
+            }
+            at.forward_char();
+        }
+        Some(all.unwrap_or_default())
+    }
+
+    pub fn toggle_format(self: &Rc<Self>, format: Format) {
+        let mut style = self.selection_style().unwrap_or(self.style.get());
+        let (field, tag) = match format {
+            Format::Bold => (&mut style.bold, &self.tags.bold),
+            Format::Italic => (&mut style.italic, &self.tags.italic),
+            Format::Underline => (&mut style.underline, &self.tags.underline),
+        };
+        *field = !*field;
+        let on = *field;
+        if let Some((start, end)) = self.buffer.selection_bounds() {
+            self.edit(|| self.set_tag(tag, &start, &end, on));
+        }
+        self.style.set(style);
+        self.sync_buttons();
+    }
+
+    pub fn toggle_list(self: &Rc<Self>, list: List) {
+        let (first, last) = match self.buffer.selection_bounds() {
+            // A selection ending at the start of a line does not include it.
+            Some((start, end)) if end.starts_line() => (start.line(), end.line() - 1),
+            Some((start, end)) => (start.line(), end.line()),
+            None => (self.cursor().line(), self.cursor().line()),
+        };
+        let kinds = self.kinds();
+        let selected = &kinds[first as usize..=last as usize];
+        let remove = selected.iter().all(|(kind, _)| list.matches(*kind));
+        self.edit(|| {
+            for (line, (kind, skip)) in (first..).zip(selected) {
+                let kind = match list {
+                    _ if remove => Kind::Plain,
+                    _ if list.matches(*kind) => continue,
+                    List::Check => Kind::Check(false),
+                    List::Bullet => Kind::Bullet,
+                    List::Number => Kind::Number(1),
+                };
+                self.set_prefix(line, *skip, kind);
+            }
+        });
+    }
+
+    pub fn toggle_check_at_cursor(self: &Rc<Self>) {
+        self.toggle_check(self.cursor().line());
+    }
+
+    fn toggle_check(self: &Rc<Self>, line: i32) {
+        let Kind::Check(done) = self.kinds()[line as usize].0 else { return };
+        self.edit(|| {
+            // Insert before deleting, so that a cursor on this line stays put.
+            let mut start = self.line_start(line);
+            let cursor = self.cursor().offset();
+            let mut end = start;
+            end.forward_char();
+            let unfocused = start.has_tag(&self.tags.unfocused);
+            self.buffer.delete(&mut start, &mut end);
+            self.buffer.insert(&mut start, if done { "☐" } else { "☑" });
+            // Keep grayed out lines as they are, or they would fade out anew.
+            self.set_tag(&self.tags.unfocused, &self.line_start(line), &start, unfocused);
+            if !self.buffer.has_selection() {
+                self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
+            }
+        });
+        self.fade_check(line, !done);
+    }
+
+    fn checkbox_at(&self, x: f64, y: f64) -> Option<i32> {
+        let (x, y) =
+            self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let (at, _) = self.view.line_at_y(y);
+        // Forgive clicks that just miss the box.
+        let area = self.view.check_area(&at)?.inset_r(-2.0, -2.0);
+        area.contains_point(&graphene::Point::new(x as f32, y as f32)).then(|| at.line())
+    }
+
+    // ---- Undo ----
+
+    /// Records the current state if it differs from the last recorded one.
+    fn commit(&self) {
+        let lines = self.lines();
+        let mut history = self.history.borrow_mut();
+        let position = self.position.get();
+        let previous = history.get(position).map_or(&[][..], |s| &s.lines);
+        if previous.iter().map(|line| &**line).eq(&lines) {
+            return;
+        }
+        let lines = share_lines(previous, lines);
+        history.truncate(position + 1);
+        history.push(Snapshot { lines, cursor: self.cursor().offset() });
+        if history.len() > MAX_HISTORY {
+            history.remove(0);
+        }
+        self.position.set(history.len() - 1);
+    }
+
+    pub fn undo(self: &Rc<Self>) {
+        self.commit();
+        self.go_to(self.position.get().checked_sub(1));
+    }
+
+    pub fn redo(self: &Rc<Self>) {
+        self.commit();
+        self.go_to(Some(self.position.get() + 1));
+    }
+
+    fn go_to(self: &Rc<Self>, position: Option<usize>) {
+        let Some(position) = position else { return };
+        {
+            let history = self.history.borrow();
+            let Some(snapshot) = history.get(position) else { return };
+            self.set_lines(&snapshot.lines, snapshot.cursor);
+        }
+        self.position.set(position);
+        self.cursor_moved();
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+        self.schedule_save();
+    }
+}
+
+fn is_renaming(stack: &gtk::Stack) -> bool {
+    stack.visible_child_name().is_some_and(|name| name == "rename")
+}
+
+impl List {
+    fn matches(self, kind: Kind) -> bool {
+        matches!(
+            (self, kind),
+            (List::Check, Kind::Check(_))
+                | (List::Bullet, Kind::Bullet)
+                | (List::Number, Kind::Number(_))
+        )
+    }
+}
+
+/// Reuses the previous lines before and after the edited part of a note.
+fn share_lines(previous: &[Rc<Line>], lines: Vec<Line>) -> Vec<Rc<Line>> {
+    let start = previous.iter().zip(&lines).take_while(|(old, new)| ***old == **new).count();
+    let (old_end, new_end) = (previous.len(), lines.len());
+    let end = previous[start..]
+        .iter()
+        .rev()
+        .zip(lines[start..].iter().rev())
+        .take_while(|(old, new)| ***old == **new)
+        .count();
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            if i < start {
+                previous[i].clone()
+            } else if i >= new_end - end {
+                previous[old_end - (new_end - i)].clone()
+            } else {
+                Rc::new(line)
+            }
+        })
+        .collect()
+}
+
+fn number(line: &Line) -> Option<u32> {
+    if let Kind::Number(n) = line.kind { Some(n) } else { None }
+}
+
+fn with(editor: &Weak<Editor>, f: impl FnOnce(&Rc<Editor>)) {
+    if let Some(editor) = editor.upgrade() {
+        f(&editor);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    impl Editor {
+        pub fn type_text(&self, text: &str) {
+            for c in text.chars() {
+                self.view.emit_insert_at_cursor(&c.to_string());
+            }
+        }
+
+        pub fn markdown(&self) -> String {
+            self.file_text(&self.lines().into_iter().map(Rc::new).collect::<Vec<_>>())
+        }
+
+        pub fn title(&self) -> String {
+            self.title_label.text().into()
+        }
+
+        pub fn title_width(&self) -> i32 {
+            self.title_stack.width()
+        }
+
+        /// Clicks the title, if possible, and enters another without confirming.
+        pub fn enter_title(&self, title: &str) {
+            if self.title_button.can_target() {
+                self.title_button.emit_clicked();
+                self.title_entry.set_text(title);
+            }
+        }
+
+        pub fn confirm_title(&self) {
+            self.title_entry.emit_activate();
+        }
+
+        pub fn cancel_title(&self) {
+            self.finish_rename(false);
+        }
+
+        pub fn shown(&self) -> String {
+            self.buffer.text(&self.buffer.start_iter(), &self.buffer.end_iter(), true).into()
+        }
+
+        /// Only the box itself reacts to clicks, and only on checklist lines.
+        pub fn check_clicking(&self) {
+            for (line, (kind, _)) in self.kinds().into_iter().enumerate() {
+                let area = self.view.iter_location(&self.line_start(line as i32));
+                let (x, y) = self.view.buffer_to_window_coords(
+                    gtk::TextWindowType::Widget,
+                    area.x() + area.width() / 2,
+                    area.y() + area.height() / 2,
+                );
+                let expected = matches!(kind, Kind::Check(_)).then_some(line as i32);
+                assert_eq!(self.checkbox_at(x as f64, y as f64), expected);
+                assert_eq!(self.checkbox_at(x as f64 + 40.0, y as f64), None);
+            }
+        }
+
+        /// The lines that are grayed out. Panics if one is so only in part.
+        pub fn unfocused(&self) -> Vec<i32> {
+            let tag = &self.tags.unfocused;
+            let mut lines = Vec::new();
+            for line in 0..self.buffer.line_count() {
+                let (mut at, end) = (self.line_start(line), self.line_end(line));
+                let on = at.has_tag(tag);
+                while at < end {
+                    assert_eq!(at.has_tag(tag), on, "line {line}");
+                    at.forward_char();
+                }
+                if on {
+                    lines.push(line);
+                }
+            }
+            lines
+        }
+
+        /// Checks or unchecks an item, like a click on its box.
+        pub fn check(self: &Rc<Self>, line: i32) {
+            self.toggle_check(line);
+        }
+
+        /// The shade of each item that is fading after being checked. Panics
+        /// if the text does not show it.
+        pub fn check_shades(&self) -> Vec<usize> {
+            let shown = |at: &gtk::TextIter| {
+                let has = |f: &CheckFade| at.has_tag(&f.focused) || at.has_tag(&f.unfocused);
+                self.tags.check_fades.iter().position(has).map(|i| i + 1)
+            };
+            let mut all: Vec<_> = (0..self.buffer.line_count())
+                .filter_map(|line| {
+                    let mut last = self.line_end(line);
+                    last.backward_char();
+                    shown(&last)
+                })
+                .collect();
+            let mut shades: Vec<_> = self.checking.borrow().iter().map(|c| c.shade).collect();
+            all.sort();
+            shades.sort();
+            assert_eq!(all, shades);
+            shades
+        }
+
+        pub fn fading(&self) -> bool {
+            (0..self.buffer.line_count())
+                .any(|line| (1..FADE_STEPS).contains(&self.shade(&self.line_start(line))))
+        }
+
+        /// The text after a checkbox starts where its wrapped lines do.
+        pub fn check_gaps(&self) {
+            let scale = f64::from(self.zoom()) / 100.0;
+            for (line, (kind, skip)) in self.kinds().into_iter().enumerate() {
+                if matches!(kind, Kind::Check(_)) {
+                    let mut at = self.line_start(line as i32);
+                    at.forward_chars(skip);
+                    let gap = f64::from(self.view.iter_location(&at).x()) - LIST_INDENT;
+                    assert!((gap / scale - CHECK_INDENT).abs() <= 2.0, "{gap} at {scale}");
+                }
+            }
+        }
+
+        pub fn go_to_line(&self, line: i32) {
+            self.buffer.place_cursor(&self.line_end(line));
+        }
+
+        /// Checklists start where plain text does, other lists further in.
+        pub fn check_indents(&self) {
+            for (line, (kind, _)) in self.kinds().into_iter().enumerate() {
+                let x = self.view.iter_location(&self.line_start(line as i32)).x();
+                match kind {
+                    Kind::Bullet | Kind::Number(_) => assert!(x > LIST_INDENT as i32),
+                    _ => assert_eq!(x, LIST_INDENT as i32, "line {line}"),
+                }
+            }
+        }
+
+        /// The lines that show a checkbox. Panics if other text is tagged as one.
+        pub fn boxes(&self) -> Vec<i32> {
+            let mut lines = Vec::new();
+            let mut at = self.buffer.start_iter();
+            while !at.is_end() {
+                if at.has_tag(&self.tags.check) {
+                    assert!(at.starts_line() && matches!(at.char(), '☐' | '☑'));
+                    lines.push(at.line());
+                }
+                at.forward_char();
+            }
+            lines
+        }
+
+        pub fn sees_cursor(&self) -> bool {
+            self.cursor_visible()
+        }
+
+        pub fn select(&self, start: i32, end: i32) {
+            let at = |o| self.buffer.iter_at_offset(o);
+            self.buffer.select_range(&at(end), &at(start));
+        }
+    }
+
+    /// Called from the single GTK test in main.rs: GTK is bound to one thread.
+    pub fn run(store: Store) {
+        let e = Editor::new(store, |m| panic!("{m}"));
+        let reset = |text: &str| {
+            e.path.replace(None);
+            e.show(text);
+            e.buffer.place_cursor(&e.buffer.end_iter());
+        };
+
+        for source in [
+            "# T\n\n**b** *i* <u>u</u> ***<u>all</u>***\n- a\n- [ ] b\n- [x] c\n1. d\n2. e\n",
+            "---\nx: y\n---\n5. a\n6. b\n   - nested\n7. c\n```\n1. x\n1. y\n- z\n```\n",
+            "",
+            "# T\n* a\n+ b\n**x *y*** `a*b` é😀\n",
+        ] {
+            reset(source);
+            assert_eq!(e.markdown(), source);
+        }
+
+        // Inline styles, style toggled while typing.
+        reset("");
+        e.type_text("Hi\nab");
+        e.toggle_format(Format::Bold);
+        e.type_text("cd");
+        e.toggle_format(Format::Bold);
+        e.type_text("ef");
+        assert_eq!(e.markdown(), "# Hi\n\nHi\nab**cd**ef\n");
+
+        // Lists continue, end, and renumber.
+        reset("");
+        e.type_text("T\n- a\nb\n\nx\n1. one\ntwo\nthree\n\n[] do");
+        assert_eq!(e.shown(), "T\n• a\n• b\nx\n1. one\n2. two\n3. three\n☐ do");
+        assert_eq!(e.markdown(), "# T\n\nT\n- a\n- b\nx\n1. one\n2. two\n3. three\n- [ ] do\n");
+        let two = e.line_start(5).offset();
+        e.select(two, e.line_start(6).offset());
+        e.buffer.delete_selection(true, true);
+        assert!(e.shown().contains("1. one\n2. three\n"));
+        // Deleting the first item restarts the list at 1.
+        e.select(e.line_start(4).offset(), e.line_start(5).offset());
+        e.buffer.delete_selection(true, true);
+        assert!(e.shown().contains("x\n1. three\n"), "{}", e.shown());
+
+        // Typing inside a prefix, splitting an item, deleting across items.
+        reset("T\n- ab\n- cd\n");
+        e.buffer.place_cursor(&e.line_start(1));
+        e.type_text("x");
+        assert_eq!(e.shown(), "T\n• xab\n• cd");
+        e.type_text("\n");
+        assert_eq!(e.shown(), "T\n• x\n• ab\n• cd");
+        e.select(e.line_end(1).offset(), e.line_start(2).offset());
+        e.buffer.delete_selection(true, true);
+        assert_eq!(e.shown(), "T\n• xab\n• cd");
+        e.buffer.place_cursor(&e.buffer.iter_at_line_offset(2, 2).unwrap());
+        e.view.emit_backspace();
+        assert_eq!(e.shown(), "T\n• xab\ncd");
+
+        // Toolbar lists over a selection, and checking items off.
+        reset("T\na\nb\n");
+        e.select(2, 5);
+        e.toggle_list(List::Number);
+        assert_eq!(e.shown(), "T\n1. a\n2. b");
+        e.toggle_list(List::Check);
+        assert_eq!(e.shown(), "T\n☐ a\n☐ b");
+        e.toggle_check(2);
+        assert_eq!(e.markdown(), "T\n- [ ] a\n- [x] b\n");
+        assert!(e.line_end(2).ends_tag(Some(&e.tags.done)));
+        e.toggle_list(List::Check);
+        assert_eq!(e.shown(), "T\na\nb");
+
+        // Only the box character of real checklist lines becomes a checkbox.
+        reset("T\n- [ ] a\n- [x] b\n```\n☐ code\n```\n");
+        assert_eq!(e.boxes(), [1, 2]);
+        e.toggle_check(1);
+        assert_eq!(e.boxes(), [1, 2]);
+        e.undo();
+        assert_eq!(e.boxes(), [1, 2]);
+        e.buffer.place_cursor(&e.line_start(1));
+        e.type_text("x");
+        assert_eq!((e.boxes(), e.line_text(1)), (vec![1, 2], "☐ xa".into()));
+        e.type_text("\n");
+        assert_eq!(e.boxes(), [1, 2, 3]);
+        e.toggle_list(List::Check);
+        assert_eq!(e.boxes(), [1, 3]);
+
+        // Undo and redo keep formatting.
+        reset("T\nword\n");
+        e.select(2, 6);
+        e.toggle_format(Format::Italic);
+        assert_eq!(e.markdown(), "T\n*word*\n");
+        e.buffer.place_cursor(&e.buffer.end_iter());
+        e.type_text("s");
+        assert_eq!(e.markdown(), "T\n*words*\n");
+        e.select(0, 7);
+        e.buffer.delete_selection(true, true);
+        e.undo();
+        assert_eq!(e.markdown(), "T\n*words*\n".replace("words", "word"));
+        e.undo();
+        assert_eq!(e.markdown(), "T\nword\n");
+        e.redo();
+        assert_eq!(e.markdown(), "T\n*word*\n");
+        for _ in 0..5 {
+            e.undo();
+        }
+        assert_eq!(e.markdown(), "T\nword\n");
+        e.cancel_timer();
+
+        // Focus mode grays out all lines but those being worked on.
+        let source = "T\n**a** b\n- [x] c\nd\n";
+        reset(source);
+        assert!(e.unfocused().is_empty());
+        e.set_focus_mode(true);
+        assert_eq!(e.unfocused(), [0, 1, 2]);
+        e.go_to_line(1);
+        assert_eq!(e.unfocused(), [0, 2, 3]);
+        assert_eq!((e.markdown(), e.boxes()), (source.into(), vec![2]));
+        e.type_text("\nnew");
+        assert_eq!(e.unfocused(), [0, 1, 3, 4]);
+        e.undo();
+        e.select(e.line_start(1).offset(), e.line_end(2).offset());
+        assert_eq!(e.unfocused(), [0, 3]);
+        e.set_focus_mode(false);
+        assert!(e.unfocused().is_empty());
+        e.cancel_timer();
+
+        // Undo steps share the lines that an edit did not touch.
+        reset("T\n**a**\nb\nc\n");
+        e.buffer.place_cursor(&e.line_end(2));
+        e.type_text("x\ny");
+        e.commit();
+        {
+            let history = e.history.borrow();
+            let (old, new) = (&history[0].lines, &history.last().unwrap().lines);
+            assert_eq!((old.len(), new.len()), (4, 5));
+            for (i, j) in [(0, 0), (1, 1), (3, 4)] {
+                assert!(Rc::ptr_eq(&old[i], &new[j]), "line {i}");
+            }
+        }
+        e.undo();
+        assert_eq!(e.markdown(), "T\n**a**\nb\nc\n");
+        e.redo();
+        assert_eq!(e.markdown(), "T\n**a**\nbx\ny\nc\n");
+        e.cancel_timer();
+    }
+}
