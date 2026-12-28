@@ -149,6 +149,7 @@ impl NoteView {
 
     /// Where the checkbox of the line starting at `at` is, in buffer coordinates.
     pub fn check_area(&self, at: &gtk::TextIter) -> Option<graphene::Rect> {
+        let at = &crate::editor::mark_of(at);
         if !at.has_tag(self.imp().check.get()?) {
             return None;
         }
@@ -176,7 +177,7 @@ impl NoteView {
                 let mut faint = self.imp().faint.get().into_iter().flatten();
                 let opacity = faint.find(|(tag, _)| at.has_tag(tag)).map_or(1.0, |(_, o)| *o);
                 snapshot.push_opacity(opacity);
-                self.draw_check(snapshot, &area, at.char() == '☑');
+                self.draw_check(snapshot, &area, crate::editor::mark_of(&at).char() == '☑');
                 snapshot.pop();
             }
             if !at.forward_line() || self.line_yrange(&at).0 > visible.y() + visible.height() {

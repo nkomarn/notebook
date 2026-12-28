@@ -531,6 +531,49 @@ mod tests {
         panic!("messages keep coming");
     }
 
+    /// How nested lists look.
+    fn check_nested(app: &Rc<App>, dir: &Path) {
+        let e = &app.editor;
+        let path = dir.join("nested.md");
+        let long = "a long item that needs more than one line, so that it is wrapped";
+        let text = format!(
+            "# Nested\n\n- one\n  - two\n    - three, {long}\n      - four\n\n\
+             1. one\n   1. two, {long}\n   2. two\n      1. three\n2. one\n\n\
+             - [ ] one\n  - [x] two\n    - [ ] three, {long}\n  - two\n- [x] one\n\n\
+             - one\n  - [ ] two\n"
+        );
+        fs::write(&path, &text).unwrap();
+        e.open(&path).unwrap();
+        app.show_editor();
+        e.view.grab_focus();
+        for zoom in [100, 50, 80, 110, 200, 300] {
+            app.editor.set_zoom(zoom);
+            wait(400);
+            e.check_nesting();
+            e.check_gaps();
+            if zoom <= 100 {
+                e.check_clicking();
+            }
+            if zoom == 100 || zoom == 300 {
+                screenshot(app, &format!("nested-{zoom}.png"));
+            }
+        }
+        e.set_zoom(100);
+        assert_eq!(e.markdown(), text);
+        e.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        // The deepest level still fits.
+        let deep: String = (0..9).map(|i| format!("{}- {long}\n", "  ".repeat(i))).collect();
+        fs::write(&path, deep).unwrap();
+        e.open(&path).unwrap();
+        app.window.set_default_size(420, 500);
+        screenshot(app, "nested-deep.png");
+        app.window.set_default_size(720, 680);
+        e.open_new();
+        fs::remove_file(&path).unwrap();
+        wait(300);
+    }
+
     /// Other programs changing the open note.
     fn check_sync(app: &Rc<App>, dir: &Path, trash: &Path) {
         const UPDATED: &str = "Note updated from disk";
@@ -1107,6 +1150,7 @@ mod tests {
         }
 
         manager.set_color_scheme(adw::ColorScheme::ForceDark);
+        check_nested(&app, &dir);
         check_sync(&app, &dir, &data.join("Trash/files"));
 
         // The next start uses the stored settings.

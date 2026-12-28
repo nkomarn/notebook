@@ -31,6 +31,8 @@ pub struct Span {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Line {
     pub kind: Kind,
+    /// How deep a list item is nested, up to [`MAX_LEVEL`].
+    pub level: u8,
     pub spans: Vec<Span>,
 }
 
@@ -42,6 +44,9 @@ impl Line {
 
 /// The original source of every line of a loaded file, keyed by its meaning.
 pub type Sources = HashMap<Line, String>;
+
+/// Items nested deeper than this are kept as literal text.
+pub const MAX_LEVEL: u8 = 8;
 
 /// Longest title taken from a note's text, in characters.
 const MAX_TITLE: usize = 100;
@@ -103,13 +108,15 @@ pub fn parse(source: &str) -> (Vec<Line>, Sources) {
     let raw: Vec<&str> = source.split('\n').collect();
     let fenced = fences(&raw);
     let mut sources = Sources::new();
+    let mut nesting = Nesting::default();
     let mut lines = Vec::with_capacity(raw.len());
     for (i, text) in raw.iter().enumerate() {
         let line = if fenced[i] {
-            Line { kind: Kind::Plain, spans: literal(text) }
+            nesting.pass(text);
+            Line { kind: Kind::Plain, level: 0, spans: literal(text) }
         } else {
-            let (kind, content) = parse_prefix(text);
-            Line { kind, spans: parse_inline(content) }
+            let (kind, level, content) = nesting.read(text);
+            Line { kind, level, spans: parse_inline(content) }
         };
         if !fenced[i] {
             sources.insert(line.clone(), text.to_string());
@@ -123,23 +130,110 @@ pub fn serialize(lines: &[impl Borrow<Line>], sources: &Sources) -> String {
     let texts: Vec<String> = lines.iter().map(|line| line.borrow().text()).collect();
     let fenced = fences(&texts.iter().map(String::as_str).collect::<Vec<_>>());
     let mut out = String::new();
+    let mut nesting = Nesting::default();
     for (i, line) in lines.iter().map(Borrow::borrow).enumerate() {
         if fenced[i] && line.kind == Kind::Plain {
+            nesting.pass(&texts[i]);
             out.push_str(&texts[i]);
-        } else if let Some(source) = sources.get(line) {
+        } else if let Some((source, after)) = sources.get(line).and_then(|source| {
+            // The same indentation can mean something else below another line.
+            let mut after = nesting.clone();
+            let (kind, level, _) = after.read(source);
+            ((kind, level) == (line.kind, line.level)).then_some((source, after))
+        }) {
+            nesting = after;
             out.push_str(source);
         } else {
-            match line.kind {
-                Kind::Plain => {}
-                Kind::Bullet => out.push_str("- "),
-                Kind::Number(n) => out.push_str(&format!("{n}. ")),
-                Kind::Check(done) => out.push_str(if done { "- [x] " } else { "- [ ] " }),
-            }
-            out.push_str(&write_inline(&line.spans));
+            let mark = match line.kind {
+                Kind::Plain => String::new(),
+                Kind::Bullet => "- ".into(),
+                Kind::Number(n) => format!("{n}. "),
+                Kind::Check(done) => if done { "- [x] " } else { "- [ ] " }.into(),
+            };
+            let indent = " ".repeat(nesting.indent(line.level));
+            let text = format!("{indent}{mark}{}", write_inline(&line.spans));
+            nesting.read(&text);
+            out.push_str(&text);
         }
         out.push('\n');
     }
     if out.trim().is_empty() { String::new() } else { out }
+}
+
+/// Works out how deep list items are nested, line by line.
+#[derive(Clone, Default)]
+struct Nesting {
+    /// The column where the text of each open item starts, outermost first.
+    /// Items further in than that are nested in it.
+    columns: Vec<usize>,
+}
+
+impl Nesting {
+    /// Splits a line into its kind, level and content.
+    fn read<'a>(&mut self, text: &'a str) -> (Kind, u8, &'a str) {
+        let item = text.trim_start_matches([' ', '\t']);
+        let indent = text[..text.len() - item.len()].chars().fold(0, |column, c| {
+            if c == '\t' { (column / 4 + 1) * 4 } else { column + 1 }
+        });
+        let (kind, content) = parse_prefix(item);
+        let level = self.columns.iter().take_while(|column| **column <= indent).count();
+        let parent = level.checked_sub(1).map_or(0, |parent| self.columns[parent]);
+        // Markdown takes text that is indented any further for code.
+        if kind == Kind::Plain || indent - parent > 3 || level > MAX_LEVEL.into() {
+            self.pass(text);
+            return (Kind::Plain, 0, text);
+        }
+        self.columns.truncate(level);
+        let marker = item.find(' ').unwrap_or(item.len());
+        let after = &item[marker..];
+        let spaces = after.len() - after.trim_start_matches(' ').len();
+        let gap = if spaces > 4 || spaces == after.len() { 1 } else { spaces };
+        self.columns.push(indent + marker + gap);
+        (kind, level as u8, content)
+    }
+
+    /// Skips a line that is not a list item.
+    fn pass(&mut self, text: &str) {
+        if ends_list(text) {
+            self.columns.clear();
+        }
+    }
+
+    /// The indentation for an item of this level.
+    fn indent(&self, level: u8) -> usize {
+        let parent = usize::from(level).min(self.columns.len()).checked_sub(1);
+        parent.map_or(0, |parent| self.columns[parent])
+    }
+}
+
+/// Whether nothing below this text, which is no list item, can be nested in an
+/// item above it.
+pub fn ends_list(text: &str) -> bool {
+    !text.is_empty() && !text.starts_with([' ', '\t'])
+}
+
+/// The number of a nested item as letters: a to z, then aa and so on.
+pub fn letters(mut n: u32) -> String {
+    if n == 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        out.insert(0, char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+    }
+    out.into_iter().collect()
+}
+
+/// The reverse of [`letters`].
+pub fn from_letters(text: &str) -> Option<u32> {
+    if text == "0" {
+        return Some(0);
+    }
+    let digit = |c: char| c.is_ascii_lowercase().then(|| c as u32 - 'a' as u32 + 1);
+    let n = text.chars().try_fold(0u32, |n, c| n.checked_mul(26)?.checked_add(digit(c)?))?;
+    (n > 0).then_some(n)
 }
 
 /// Marks lines that belong to a closed ``` or ~~~ code block, fences included.
@@ -555,6 +649,81 @@ mod tests {
         use Kind::*;
         assert_eq!(kinds, [Plain, Bullet, Check(false), Check(true), Number(3), Plain]);
         assert_eq!(lines[5].text(), "## e");
+    }
+
+    #[test]
+    fn nesting_follows_indentation() {
+        for (source, levels) in [
+            ("- a\n  - b\n    - c\n  - d\n- e\n", &[0, 1, 2, 1, 0][..]),
+            ("- a\n    - b\n        - c\n", &[0, 1, 2]),
+            ("- a\n\t- b\n\t\t- [x] c\n", &[0, 1, 2]),
+            ("1. a\n   - b\n10. c\n    1. d\n", &[0, 1, 0, 1]),
+            // Too little, a blank line, more text of the item, and other text.
+            ("1. a\n  - b\n", &[0, 0]),
+            ("- a\n\n  - b\n", &[0, 0, 1]),
+            ("- a\n  text\n  - b\n", &[0, 0, 1]),
+            ("- a\ntext\n  - b\n", &[0, 0, 0]),
+        ] {
+            let (lines, sources) = parse(source);
+            assert_eq!(lines.iter().map(|l| l.level).collect::<Vec<_>>(), levels, "{source}");
+            assert_eq!(serialize(&lines, &sources), source);
+        }
+        // Not lists.
+        for source in ["    - code\n", "- a\n      - far\n", "  text\n"] {
+            assert_eq!(parse(source).0.last().unwrap().kind, Kind::Plain, "{source}");
+        }
+        let deep: String = (0..12).map(|i| format!("{}- x\n", "  ".repeat(i))).collect();
+        let (lines, sources) = parse(&deep);
+        assert_eq!(lines.iter().map(|l| l.level).max(), Some(MAX_LEVEL));
+        assert_eq!(serialize(&lines, &sources), deep);
+    }
+
+    #[test]
+    fn moved_items_stay_nested() {
+        // Indentation that was right below a bullet is not below a number.
+        let (mut lines, sources) = parse("- a\n  - b\n    - c\n");
+        lines[0].kind = Kind::Number(10);
+        assert_eq!(serialize(&lines, &sources), "10. a\n    - b\n      - c\n");
+        lines[1].level = 0;
+        lines[2].level = 1;
+        assert_eq!(serialize(&lines, &sources), "10. a\n- b\n  - c\n");
+    }
+
+    #[test]
+    fn any_nesting_round_trips() {
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        for _ in 0..5_000 {
+            let mut limit = 0;
+            let mut lines = Vec::new();
+            for i in 0..next(12) + 1 {
+                let kind = match next(6) {
+                    0 => Kind::Plain,
+                    1 | 2 => Kind::Bullet,
+                    3 => Kind::Check(next(2) == 0),
+                    _ => Kind::Number([1, 9, 10, 123][next(4) as usize]),
+                };
+                let level = if kind == Kind::Plain { 0 } else { next(limit + 1) as u8 };
+                limit = if kind == Kind::Plain { 0 } else { u32::from(MAX_LEVEL.min(level + 1)) };
+                lines.push(Line { kind, level, spans: literal(&format!("x{i}")) });
+            }
+            let text = serialize(&lines, &Sources::new());
+            let (read, sources) = parse(&text);
+            assert_eq!(read, lines, "{text}");
+            assert_eq!(serialize(&read, &sources), text);
+        }
+    }
+
+    #[test]
+    fn letters_count_up() {
+        for (n, text) in [(0, "0"), (1, "a"), (26, "z"), (27, "aa"), (52, "az"), (703, "aaa")] {
+            assert_eq!((letters(n), from_letters(text)), (text.into(), Some(n)));
+        }
+        assert!((1..2000).all(|n| from_letters(&letters(n)) == Some(n)));
+        assert!(["", "A", "a1", "1", "aaaaaaaaaa"].iter().all(|t| from_letters(t).is_none()));
     }
 
     #[test]

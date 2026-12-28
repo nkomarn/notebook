@@ -37,6 +37,10 @@ const MARGINS_FROM: i32 = 400;
 const MAX_HISTORY: usize = 200;
 /// Pixels at 100 % zoom.
 const LIST_INDENT: f64 = 24.0;
+/// How much further in each level of a list is.
+const LEVEL_INDENT: f64 = 32.0;
+/// The marks of bullet lists, by level. Deeper ones start over.
+const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 /// From the left edge of a checkbox to its text.
 const CHECK_INDENT: f64 = 32.0;
 /// Text of finished items. Readable on both light and dark backgrounds.
@@ -125,6 +129,11 @@ struct Tags {
     underline: gtk::TextTag,
     list: gtk::TextTag,
     checklist: gtk::TextTag,
+    /// For nested items, by level: checkboxes, and other marks.
+    nested: Vec<[gtk::TextTag; 2]>,
+    /// On the prefix of every list item, to tell those of nested items from
+    /// text that looks the same.
+    prefix: gtk::TextTag,
     done: gtk::TextTag,
     check_fades: Vec<CheckFade>,
     fades: Vec<Fade>,
@@ -194,6 +203,8 @@ pub struct Editor {
     displaced: RefCell<String>,
     /// Prefix characters to remove once the deletion in progress is done.
     joining: Cell<i32>,
+    /// Whether there were nested items after the last edit.
+    nested: Cell<bool>,
     /// Numbers that lists may start with, other than 1.
     starts: RefCell<HashSet<u32>>,
     /// Set while this module edits the buffer itself.
@@ -235,30 +246,74 @@ fn mix(a: gdk::RGBA, b: gdk::RGBA, part: f32) -> gdk::RGBA {
     )
 }
 
-fn prefix(kind: Kind) -> String {
-    match kind {
-        Kind::Plain => String::new(),
-        Kind::Bullet => "• ".into(),
-        Kind::Number(n) => format!("{n}. "),
-        Kind::Check(false) => "☐ ".into(),
-        Kind::Check(true) => "☑ ".into(),
-    }
+/// A list prefix as shown: a tab for each level, a mark, and a space.
+fn prefix(kind: Kind, level: u8) -> String {
+    let mark = match kind {
+        Kind::Plain => return String::new(),
+        Kind::Bullet => BULLETS[usize::from(level) % BULLETS.len()].into(),
+        Kind::Number(n) if level > 0 => format!("{}.", markdown::letters(n)),
+        Kind::Number(n) => format!("{n}."),
+        Kind::Check(false) => "☐".into(),
+        Kind::Check(true) => "☑".into(),
+    };
+    format!("{}{mark} ", "\t".repeat(level.into()))
 }
 
-/// What a displayed line is, and how many characters its prefix takes.
-fn classify(text: &str, fenced: bool) -> (Kind, i32) {
-    if fenced {
-        return (Kind::Plain, 0);
-    }
+/// What a line in the buffer is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Item {
+    kind: Kind,
+    level: u8,
+    /// Length of its prefix in characters.
+    skip: i32,
+    /// Whether the prefix has the right mark for the level.
+    exact: bool,
+    /// Whether nothing below can be nested in an item above.
+    ends_list: bool,
+}
+
+const PLAIN: Item = Item { kind: Kind::Plain, level: 0, skip: 0, exact: true, ends_list: false };
+
+/// What a line is that starts with this text, if it is not nested.
+fn classify(text: &str) -> Item {
     for kind in [Kind::Bullet, Kind::Check(false), Kind::Check(true)] {
-        if text.starts_with(&prefix(kind)) {
-            return (kind, 2);
+        if text.starts_with(&prefix(kind, 0)) {
+            return Item { kind, skip: 2, ..PLAIN };
         }
     }
     if let Some((n, len)) = markdown::number_prefix(text) {
-        return (Kind::Number(n), len as i32);
+        return Item { kind: Kind::Number(n), skip: len as i32, ..PLAIN };
     }
-    (Kind::Plain, 0)
+    PLAIN
+}
+
+/// Whether this text could start with a prefix that `classify` does not know.
+/// Looking for the tag on all lines would be slow.
+fn may_be_prefix(text: &str) -> bool {
+    let mark = text.split(' ').next().unwrap_or_default();
+    let letters = mark.strip_suffix('.');
+    mark.starts_with('\t')
+        || BULLETS.contains(&mark)
+        || letters.is_some_and(|letters| markdown::from_letters(letters).is_some())
+}
+
+/// Reads text that is known to be a prefix. Any mark can be at any level, as
+/// edits can change the level only.
+fn read_prefix(text: &str) -> Option<Item> {
+    let mark = text.trim_start_matches('\t');
+    let level = u8::try_from(text.len() - mark.len()).ok()?;
+    let mark = mark.strip_suffix(' ')?;
+    let kind = match mark {
+        "☐" => Kind::Check(false),
+        "☑" => Kind::Check(true),
+        _ if BULLETS.contains(&mark) => Kind::Bullet,
+        _ => {
+            let number = mark.strip_suffix('.')?;
+            Kind::Number(number.parse().ok().or_else(|| markdown::from_letters(number))?)
+        }
+    };
+    let exact = prefix(kind, level) == text;
+    Some(Item { kind, level, skip: text.chars().count() as i32, exact, ends_list: false })
 }
 
 impl Editor {
@@ -272,6 +327,11 @@ impl Editor {
             list: tag(gtk::TextTag::builder().build()),
             // Overrides `list`, so that boxes line up with plain text.
             checklist: tag(gtk::TextTag::builder().left_margin(LIST_INDENT as i32).build()),
+            // Overrides the indentation of both.
+            nested: (0..markdown::MAX_LEVEL)
+                .map(|_| [(); 2].map(|()| tag(gtk::TextTag::builder().build())))
+                .collect(),
+            prefix: tag(gtk::TextTag::builder().build()),
             bold: tag(gtk::TextTag::builder().weight(700).build()),
             italic: tag(gtk::TextTag::builder().style(pango::Style::Italic).build()),
             underline: tag(gtk::TextTag::builder().underline(pango::Underline::Single).build()),
@@ -477,6 +537,7 @@ impl Editor {
             inserted: RefCell::default(),
             displaced: RefCell::default(),
             joining: Cell::default(),
+            nested: Cell::default(),
             starts: RefCell::default(),
             busy: Cell::default(),
         });
@@ -595,13 +656,29 @@ impl Editor {
         self.view.connect_paste_clipboard(move |_| {
             with(&this, |e| {
                 let mut at = e.cursor();
-                let (_, skip) = e.kinds()[at.line() as usize];
+                let skip = e.items()[at.line() as usize].skip;
                 if !e.buffer.has_selection() && at.line_offset() < skip {
                     at.set_line_offset(skip);
                     e.buffer.place_cursor(&at);
                 }
             });
         });
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gdk::ModifierType as M;
+            let deeper = match key {
+                _ if modifiers.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK) => None,
+                gdk::Key::Tab if !modifiers.contains(M::SHIFT_MASK) => Some(true),
+                gdk::Key::Tab | gdk::Key::ISO_Left_Tab => Some(false),
+                _ => None,
+            };
+            let nested = deeper.zip(this.upgrade()).is_some_and(|(deeper, e)| e.nest(deeper));
+            if nested { glib::Propagation::Stop } else { glib::Propagation::Proceed }
+        });
+        self.view.add_controller(keys);
 
         let click = gtk::GestureClick::new();
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -787,7 +864,7 @@ impl Editor {
         let mut checking = self.checking.borrow_mut();
         let fades = &self.tags.check_fades;
         checking.retain_mut(|item| {
-            let start = self.buffer.iter_at_mark(&item.mark);
+            let start = mark_of(&self.buffer.iter_at_mark(&item.mark));
             let end = self.line_end(start.line());
             let done = start.char() == '☑' && start.has_tag(&self.tags.check);
             let target = if done { FADE_STEPS } else { 0 };
@@ -975,6 +1052,17 @@ impl Editor {
         self.tags.list.set_left_margin(LIST_INDENT as i32 + pixels(LIST_INDENT));
         self.tags.list.set_indent(-pixels(LIST_INDENT));
         self.tags.checklist.set_indent(-pixels(CHECK_INDENT));
+        for (level, tags) in (1..).zip(&self.tags.nested) {
+            let mut stops = pango::TabArray::new(level, true);
+            for i in 0..level {
+                let stop = pixels(LEVEL_INDENT * f64::from(i + 1));
+                stops.set_tab(i, pango::TabAlign::Left, stop);
+            }
+            for (tag, indent) in tags.iter().zip([CHECK_INDENT, LIST_INDENT]) {
+                tag.set_indent(-pixels(LEVEL_INDENT * f64::from(level) + indent));
+                tag.set_tabs(Some(&stops));
+            }
+        }
         self.tags.check.set_letter_spacing(pixels(CHECK_SPACING) * pango::SCALE);
         self.view.set_scale(scale as f32);
 
@@ -1342,12 +1430,41 @@ impl Editor {
         self.buffer.text(&self.line_start(line), &self.line_end(line), true).into()
     }
 
-    /// Kind and prefix length of every line.
-    fn kinds(&self) -> Vec<(Kind, i32)> {
+    /// What every line is.
+    fn items(&self) -> Vec<Item> {
         let texts: Vec<String> =
             (0..self.buffer.line_count()).map(|line| self.line_text(line)).collect();
         let fenced = markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>());
-        texts.iter().zip(fenced).map(|(t, f)| classify(t, f)).collect()
+        let item = |(line, (text, fenced)): (i32, (&String, bool))| {
+            let plain = Item { ends_list: markdown::ends_list(text), ..PLAIN };
+            if fenced {
+                return plain;
+            }
+            match classify(text) {
+                PLAIN if may_be_prefix(text) => self.tagged_item(line).unwrap_or(plain),
+                PLAIN => plain,
+                item => item,
+            }
+        };
+        (0..).zip(texts.iter().zip(fenced)).map(item).collect()
+    }
+
+    /// What a line is, going by the text tagged as its prefix.
+    fn tagged_item(&self, line: i32) -> Option<Item> {
+        let start = self.line_start(line);
+        if !start.has_tag(&self.tags.prefix) {
+            return None;
+        }
+        let mut end = start;
+        end.forward_to_tag_toggle(Some(&self.tags.prefix));
+        read_prefix(&self.buffer.text(&start, &end, true))
+    }
+
+    /// Inserts a prefix, and moves `at` behind it.
+    fn insert_prefix(&self, at: &mut gtk::TextIter, kind: Kind, level: u8) {
+        let start = at.offset();
+        self.buffer.insert(at, &prefix(kind, level));
+        self.buffer.apply_tag(&self.tags.prefix, &self.buffer.iter_at_offset(start), at);
     }
 
     fn style_at(&self, at: &gtk::TextIter) -> Style {
@@ -1360,7 +1477,7 @@ impl Editor {
 
     fn lines(&self) -> Vec<Line> {
         let mut lines = Vec::new();
-        for (i, (kind, skip)) in self.kinds().into_iter().enumerate() {
+        for (i, Item { kind, level, skip, .. }) in self.items().into_iter().enumerate() {
             let mut at = self.line_start(i as i32);
             at.forward_chars(skip);
             let end = self.line_end(i as i32);
@@ -1379,7 +1496,7 @@ impl Editor {
                 }
                 at = next;
             }
-            lines.push(Line { kind, spans });
+            lines.push(Line { kind, level, spans });
         }
         lines
     }
@@ -1395,7 +1512,7 @@ impl Editor {
             if i > 0 {
                 self.buffer.insert(&mut end, "\n");
             }
-            self.buffer.insert(&mut end, &prefix(line.kind));
+            self.insert_prefix(&mut end, line.kind, line.level);
             for span in &line.spans {
                 let start = end.offset();
                 self.buffer.insert(&mut end, &span.text);
@@ -1413,9 +1530,12 @@ impl Editor {
 
     fn set_tag(&self, tag: &gtk::TextTag, start: &gtk::TextIter, end: &gtk::TextIter, on: bool) {
         // Only touch tags that are wrong: every change re-lays out the line.
+        if start == end {
+            return;
+        }
         let mut toggle = *start;
         let uniform = !toggle.forward_to_tag_toggle(Some(tag)) || toggle >= *end;
-        if start == end || (uniform && start.has_tag(tag) == on) {
+        if uniform && start.has_tag(tag) == on {
             return;
         }
         if on {
@@ -1436,7 +1556,7 @@ impl Editor {
     /// The part of a list prefix that text inserted here would push away.
     /// Breaking the line in front of a prefix is fine, though.
     fn split_prefix(&self, at: &gtk::TextIter, text: &str) -> String {
-        let (_, skip) = self.kinds()[at.line() as usize];
+        let skip = self.items()[at.line() as usize].skip;
         let offset = at.line_offset();
         if offset >= skip || (offset == 0 && text.contains('\n')) {
             return String::new();
@@ -1450,6 +1570,7 @@ impl Editor {
         let mut start = *end;
         start.backward_chars(text.chars().count() as i32);
         self.apply_style(&start, end, self.style.get());
+        self.set_tag(&self.tags.prefix, &start, end, false);
         if text.contains('\n') {
             let pasted = text.lines().filter_map(|l| markdown::number_prefix(l)).map(|(n, _)| n);
             self.starts.borrow_mut().extend(pasted);
@@ -1467,6 +1588,7 @@ impl Editor {
             let mut start = self.buffer.iter_at_offset(at);
             self.buffer.insert(&mut start, &displaced);
             self.apply_style(&self.buffer.iter_at_offset(at), &start, Style::default());
+            self.set_tag(&self.tags.prefix, &self.buffer.iter_at_offset(at), &start, true);
             self.busy.set(false);
         }
     }
@@ -1477,7 +1599,7 @@ impl Editor {
         if start.line() == end.line() || start.line_offset() == 0 {
             return 0;
         }
-        let (_, skip) = self.kinds()[end.line() as usize];
+        let skip = self.items()[end.line() as usize].skip;
         (skip - end.line_offset()).max(0)
     }
 
@@ -1487,7 +1609,7 @@ impl Editor {
 
     fn cursor_moved(self: &Rc<Self>) {
         let mut at = self.cursor();
-        let (_, skip) = self.kinds()[at.line() as usize];
+        let skip = self.items()[at.line() as usize].skip;
         if at.line_offset() > skip {
             at.backward_char();
         }
@@ -1505,7 +1627,7 @@ impl Editor {
                 Format::Underline => style.underline,
             });
         }
-        let (kind, _) = self.kinds()[self.cursor().line() as usize];
+        let kind = self.items()[self.cursor().line() as usize].kind;
         for (list, button) in &self.list_buttons {
             button.set_active(list.matches(kind));
         }
@@ -1525,22 +1647,39 @@ impl Editor {
         } else if inserted == " " {
             self.start_list();
         }
-        self.renumber();
-        for (i, (kind, skip)) in self.kinds().into_iter().enumerate() {
+        self.arrange();
+        let mut checklist = false;
+        let items = self.items();
+        // Most notes have no nested items, and no traces of any.
+        let nested = items.iter().any(|item| item.level > 0);
+        let nested = self.nested.replace(nested) || nested;
+        for (i, Item { kind, level, skip, .. }) in items.into_iter().enumerate() {
             let (start, end) = (self.line_start(i as i32), self.line_end(i as i32));
             // Include the line break, so that empty lines get the right height.
             let mut whole = end;
             whole.forward_char();
             let mut content = start;
             content.forward_chars(skip);
-            let mut check = start;
-            if matches!(kind, Kind::Check(_)) {
+            let is_check = matches!(kind, Kind::Check(_));
+            let mark = if level > 0 { mark_of(&start) } else { start };
+            let mut check = mark;
+            if is_check {
                 check.forward_char();
             }
-            self.set_tag(&self.tags.check, &start, &check, true);
+            self.set_tag(&self.tags.check, &start, &mark, false);
+            self.set_tag(&self.tags.check, &mark, &check, true);
             self.set_tag(&self.tags.check, &check, &whole, false);
+            // Nested items are placed relative to the outermost one.
+            if level == 0 {
+                checklist = is_check;
+            }
             self.set_tag(&self.tags.list, &start, &whole, skip > 0);
-            self.set_tag(&self.tags.checklist, &start, &whole, matches!(kind, Kind::Check(_)));
+            self.set_tag(&self.tags.checklist, &start, &whole, skip > 0 && checklist);
+            if nested {
+                self.set_tag(&self.tags.prefix, &start, &content, true);
+                self.set_tag(&self.tags.prefix, &content, &whole, false);
+                self.set_level_tag(&start, &whole, level, is_check);
+            }
             self.set_tag(&self.tags.done, &start, &content, false);
             self.set_tag(&self.tags.done, &content, &end, kind == Kind::Check(true));
         }
@@ -1549,29 +1688,48 @@ impl Editor {
         self.sync_focus();
     }
 
-    /// After Enter: give the new line a prefix, or end the list if the item
-    /// was left empty.
+    /// Tags a line with the indentation of its level, instead of any other.
+    fn set_level_tag(&self, start: &gtk::TextIter, end: &gtk::TextIter, level: u8, check: bool) {
+        let wanted = level.checked_sub(1).map(|i| &self.tags.nested[usize::from(i)]);
+        let wanted = wanted.map(|[for_check, other]| if check { for_check } else { other });
+        for tag in start.tags() {
+            if Some(&tag) != wanted && self.tags.nested.iter().flatten().any(|t| *t == tag) {
+                self.buffer.remove_tag(&tag, start, end);
+            }
+        }
+        if let Some(tag) = wanted {
+            self.set_tag(tag, start, end, true);
+        }
+    }
+
+    /// After Enter: give the new line a prefix. If the item was left empty, go
+    /// up a level instead, or end the list.
     fn continue_list(&self) {
         let line = self.cursor().line();
         if line == 0 {
             return;
         }
-        let kinds = self.kinds();
-        let (kind, skip) = kinds[line as usize - 1];
-        if skip == 0 || kinds[line as usize].1 > 0 {
+        let items = self.items();
+        let Item { kind, level, skip, .. } = items[line as usize - 1];
+        if skip == 0 || items[line as usize].skip > 0 {
             return;
         }
-        let empty = self.line_text(line - 1).chars().count() as i32 == skip;
-        if empty && self.line_text(line).is_empty() {
-            self.buffer.delete(&mut self.line_start(line - 1), &mut self.line_start(line));
-            return;
-        }
-        let next = match kind {
+        let next = |kind| match kind {
             Kind::Number(n) => Kind::Number(n.saturating_add(1)),
             Kind::Check(_) => Kind::Check(false),
             kind => kind,
         };
-        self.buffer.insert(&mut self.line_start(line), &prefix(next));
+        let empty = self.line_text(line - 1).chars().count() as i32 == skip;
+        if empty && self.line_text(line).is_empty() {
+            self.buffer.delete(&mut self.line_start(line - 1), &mut self.line_start(line));
+            let mut above = items[..line as usize - 1].iter().rev();
+            if let Some(parent) = above.find(|item| item.skip > 0 && item.level < level) {
+                let mut start = self.line_start(line - 1);
+                self.insert_prefix(&mut start, next(parent.kind), parent.level);
+            }
+            return;
+        }
+        self.insert_prefix(&mut self.line_start(line), next(kind), level);
     }
 
     /// After a space: turn a typed "- ", "[] " or "1. " into a list.
@@ -1579,18 +1737,28 @@ impl Editor {
         let cursor = self.cursor();
         let line = cursor.line();
         let typed: String = self.buffer.text(&self.line_start(line), &cursor, true).into();
-        let kind = match typed.as_str() {
-            "- " | "* " | "+ " => Kind::Bullet,
-            "[] " | "[ ] " | "• [] " | "• [ ] " => Kind::Check(false),
-            "[x] " | "• [x] " => Kind::Check(true),
-            _ => {
-                if let Some((n, len)) = markdown::number_prefix(&typed)
-                    && len == typed.len()
-                {
+        let item = self.items()[line as usize];
+        // Bullets can turn into checkboxes, and tabs before a mark nest it.
+        let (level, mark) = if item.kind == Kind::Bullet {
+            (item.level, typed.chars().skip(item.skip as usize).collect())
+        } else {
+            let mark = typed.trim_start_matches('\t');
+            ((typed.len() - mark.len()).min(markdown::MAX_LEVEL.into()) as u8, mark.to_string())
+        };
+        let kind = match mark.as_str() {
+            "- " | "* " | "+ " if item.skip == 0 => Kind::Bullet,
+            "[] " | "[ ] " if matches!(item.kind, Kind::Plain | Kind::Bullet) => Kind::Check(false),
+            "[x] " if matches!(item.kind, Kind::Plain | Kind::Bullet) => Kind::Check(true),
+            _ => match markdown::number_prefix(&mark) {
+                Some((n, len)) if len == mark.len() && item.kind != Kind::Bullet => {
                     self.starts.borrow_mut().insert(n);
+                    if level == 0 {
+                        return;
+                    }
+                    Kind::Number(n)
                 }
-                return;
-            }
+                _ => return,
+            },
         };
         let texts: Vec<String> = (0..self.buffer.line_count()).map(|l| self.line_text(l)).collect();
         if markdown::fences(&texts.iter().map(String::as_str).collect::<Vec<_>>())[line as usize] {
@@ -1600,51 +1768,85 @@ impl Editor {
         self.commit();
         let mut start = self.line_start(line);
         self.buffer.delete(&mut start, &mut self.cursor());
-        self.buffer.insert(&mut start, &prefix(kind));
+        self.insert_prefix(&mut start, kind, level);
     }
 
-    fn renumber(&self) {
-        let mut previous = None;
+    /// Keeps items at most one level below the one above them, and numbers
+    /// counting up.
+    fn arrange(&self) {
+        // The number of the last item of each level.
+        let mut previous: Vec<Option<u32>> = Vec::new();
         let mut starts = HashSet::new();
-        for (line, (kind, skip)) in self.kinds().into_iter().enumerate() {
-            let Kind::Number(n) = kind else {
-                previous = None;
+        let mut limit = 0;
+        // Items that move up take those nested in them along.
+        let mut moved: Option<(u8, u8)> = None;
+        for (line, item) in (0..).zip(self.items()) {
+            if item.kind == Kind::Plain {
+                previous.clear();
+                if item.ends_list {
+                    (limit, moved) = (0, None);
+                }
                 continue;
-            };
-            let wanted = match previous {
-                Some(p) => p + 1,
-                None if self.starts.borrow().contains(&n) => n,
-                None => 1,
-            };
-            if previous.is_none() {
-                starts.insert(wanted);
             }
-            previous = Some(wanted);
-            if n != wanted {
-                self.set_prefix(line as i32, skip, Kind::Number(wanted));
+            moved = moved.filter(|(from, _)| item.level >= *from);
+            let mut level = item.level - moved.map_or(0, |(_, by)| by);
+            if level > limit {
+                level = limit;
+                moved = Some((item.level, item.level - level));
+            }
+            limit = (level + 1).min(markdown::MAX_LEVEL);
+
+            let depth = usize::from(level);
+            previous.resize(depth + 1, None);
+            let mut kind = item.kind;
+            if let Kind::Number(n) = item.kind {
+                let wanted = match previous[depth] {
+                    Some(p) => p + 1,
+                    None if self.starts.borrow().contains(&n) => n,
+                    None => 1,
+                };
+                if previous[depth].is_none() {
+                    starts.insert(wanted);
+                }
+                kind = Kind::Number(wanted);
+                previous[depth] = Some(wanted);
+            } else {
+                previous[depth] = None;
+            }
+            // Deleting a tab leaves the mark of another level.
+            if (kind, level) != (item.kind, item.level) || !item.exact {
+                self.set_prefix(line, item.skip, kind, level);
             }
         }
         self.starts.replace(starts);
     }
 
-    fn set_prefix(&self, line: i32, skip: i32, kind: Kind) {
+    fn set_prefix(&self, line: i32, skip: i32, kind: Kind, level: u8) {
         let mut start = self.line_start(line);
+        // Keep grayed out lines as they are, or they would fade out anew.
+        let unfocused = start.has_tag(&self.tags.unfocused);
         let mut end = start;
         end.forward_chars(skip);
         self.buffer.delete(&mut start, &mut end);
-        self.buffer.insert(&mut start, &prefix(kind));
+        self.insert_prefix(&mut start, kind, level);
         // Inserted text can pick up styling from the text around it.
         self.apply_style(&self.line_start(line), &start, Style::default());
+        self.set_tag(&self.tags.unfocused, &self.line_start(line), &start, unfocused);
     }
 
+    /// Backspace in a prefix moves the item up a level, or ends the list.
     fn remove_prefix_at_cursor(self: &Rc<Self>) -> bool {
         let cursor = self.cursor();
-        let (_, skip) = self.kinds()[cursor.line() as usize];
+        let Item { level, skip, .. } = self.items()[cursor.line() as usize];
         let offset = cursor.line_offset();
         if self.buffer.has_selection() || offset == 0 || offset > skip {
             return false;
         }
-        self.edit(|| self.set_prefix(cursor.line(), skip, Kind::Plain));
+        if level > 0 {
+            self.nest(false);
+        } else {
+            self.edit(|| self.set_prefix(cursor.line(), skip, Kind::Plain, 0));
+        }
         true
     }
 
@@ -1664,11 +1866,11 @@ impl Editor {
     /// The style shared by all selected text, or None without a selection.
     fn selection_style(&self) -> Option<Style> {
         let (start, end) = self.buffer.selection_bounds()?;
-        let kinds = self.kinds();
+        let items = self.items();
         let mut all: Option<Style> = None;
         let mut at = start;
         while at < end {
-            if at.line_offset() >= kinds[at.line() as usize].1 && !at.ends_line() {
+            if at.line_offset() >= items[at.line() as usize].skip && !at.ends_line() {
                 let style = self.style_at(&at);
                 let shared = all.unwrap_or(style);
                 all = Some(Style {
@@ -1698,26 +1900,79 @@ impl Editor {
         self.sync_buttons();
     }
 
-    pub fn toggle_list(self: &Rc<Self>, list: List) {
-        let (first, last) = match self.buffer.selection_bounds() {
+    /// The first and last line of the selection, or those of the cursor.
+    fn selected_lines(&self) -> (i32, i32) {
+        match self.buffer.selection_bounds() {
             // A selection ending at the start of a line does not include it.
             Some((start, end)) if end.starts_line() => (start.line(), end.line() - 1),
             Some((start, end)) => (start.line(), end.line()),
             None => (self.cursor().line(), self.cursor().line()),
-        };
-        let kinds = self.kinds();
-        let selected = &kinds[first as usize..=last as usize];
-        let remove = selected.iter().all(|(kind, _)| list.matches(*kind));
+        }
+    }
+
+    /// Moves the selected list items, and those nested in them, one level down
+    /// or up as far as possible. Returns whether there are any.
+    pub fn nest(self: &Rc<Self>, deeper: bool) -> bool {
+        let (first, last) = self.selected_lines();
+        let items = self.items();
+        if items[first as usize..=last as usize].iter().all(|item| item.skip == 0) {
+            return false;
+        }
+        let mut changes = Vec::new();
+        let mut limit = 0;
+        // The level of the item whose nested items are moving along.
+        let mut parent: Option<u8> = None;
+        for (line, item) in (0..).zip(&items) {
+            if item.kind == Kind::Plain {
+                if item.ends_list {
+                    (limit, parent) = (0, None);
+                }
+                continue;
+            }
+            parent = parent.filter(|parent| item.level > *parent);
+            let mut level = item.level;
+            let selected = (first..=last).contains(&line);
+            if parent.is_some() || (selected && (deeper || level > 0)) {
+                parent = parent.or(Some(level));
+                level = if deeper { level + 1 } else { level - 1 };
+                changes.push((line, *item, level));
+            }
+            // All or nothing, so that items stay together.
+            if level > limit {
+                return true;
+            }
+            limit = (level + 1).min(markdown::MAX_LEVEL);
+        }
+        if !changes.is_empty() {
+            self.edit(|| {
+                for (line, item, level) in changes {
+                    let kind = match item.kind {
+                        // Counted anew, unless there are others above.
+                        Kind::Number(_) if deeper => Kind::Number(1),
+                        kind => kind,
+                    };
+                    self.set_prefix(line, item.skip, kind, level);
+                }
+            });
+        }
+        true
+    }
+
+    pub fn toggle_list(self: &Rc<Self>, list: List) {
+        let (first, last) = self.selected_lines();
+        let items = self.items();
+        let selected = &items[first as usize..=last as usize];
+        let remove = selected.iter().all(|item| list.matches(item.kind));
         self.edit(|| {
-            for (line, (kind, skip)) in (first..).zip(selected) {
+            for (line, item) in (first..).zip(selected) {
                 let kind = match list {
                     _ if remove => Kind::Plain,
-                    _ if list.matches(*kind) => continue,
+                    _ if list.matches(item.kind) => continue,
                     List::Check => Kind::Check(false),
                     List::Bullet => Kind::Bullet,
                     List::Number => Kind::Number(1),
                 };
-                self.set_prefix(line, *skip, kind);
+                self.set_prefix(line, item.skip, kind, if remove { 0 } else { item.level });
             }
         });
     }
@@ -1727,10 +1982,10 @@ impl Editor {
     }
 
     fn toggle_check(self: &Rc<Self>, line: i32) {
-        let Kind::Check(done) = self.kinds()[line as usize].0 else { return };
+        let Kind::Check(done) = self.items()[line as usize].kind else { return };
         self.edit(|| {
             // Insert before deleting, so that a cursor on this line stays put.
-            let mut start = self.line_start(line);
+            let mut start = mark_of(&self.line_start(line));
             let cursor = self.cursor().offset();
             let mut end = start;
             end.forward_char();
@@ -1739,6 +1994,7 @@ impl Editor {
             self.buffer.insert(&mut start, if done { "☐" } else { "☑" });
             // Keep grayed out lines as they are, or they would fade out anew.
             self.set_tag(&self.tags.unfocused, &self.line_start(line), &start, unfocused);
+            self.set_tag(&self.tags.prefix, &self.line_start(line), &start, true);
             if !self.buffer.has_selection() {
                 self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
             }
@@ -1797,6 +2053,15 @@ impl Editor {
         self.view.scroll_mark_onscreen(&self.buffer.get_insert());
         self.schedule_save();
     }
+}
+
+/// The mark of the line starting at `start`, which is behind any tabs.
+pub fn mark_of(start: &gtk::TextIter) -> gtk::TextIter {
+    let mut at = *start;
+    while at.char() == '\t' {
+        at.forward_char();
+    }
+    at
 }
 
 fn is_renaming(stack: &gtk::Stack) -> bool {
@@ -1930,8 +2195,8 @@ pub mod tests {
 
         /// Only the box itself reacts to clicks, and only on checklist lines.
         pub fn check_clicking(&self) {
-            for (line, (kind, _)) in self.kinds().into_iter().enumerate() {
-                let area = self.view.iter_location(&self.line_start(line as i32));
+            for (line, Item { kind, .. }) in self.items().into_iter().enumerate() {
+                let area = self.view.iter_location(&mark_of(&self.line_start(line as i32)));
                 let (x, y) = self.view.buffer_to_window_coords(
                     gtk::TextWindowType::Widget,
                     area.x() + area.width() / 2,
@@ -1995,11 +2260,13 @@ pub mod tests {
         /// The text after a checkbox starts where its wrapped lines do.
         pub fn check_gaps(&self) {
             let scale = f64::from(self.zoom()) / 100.0;
-            for (line, (kind, skip)) in self.kinds().into_iter().enumerate() {
+            for (line, Item { kind, skip, .. }) in self.items().into_iter().enumerate() {
                 if matches!(kind, Kind::Check(_)) {
-                    let mut at = self.line_start(line as i32);
+                    let at_start = self.line_start(line as i32);
+                    let mut at = at_start;
                     at.forward_chars(skip);
-                    let gap = f64::from(self.view.iter_location(&at).x()) - LIST_INDENT;
+                    let mark = self.view.iter_location(&mark_of(&at_start)).x();
+                    let gap = f64::from(self.view.iter_location(&at).x() - mark);
                     assert!((gap / scale - CHECK_INDENT).abs() <= 2.0, "{gap} at {scale}");
                 }
             }
@@ -2011,11 +2278,36 @@ pub mod tests {
 
         /// Checklists start where plain text does, other lists further in.
         pub fn check_indents(&self) {
-            for (line, (kind, _)) in self.kinds().into_iter().enumerate() {
+            for (line, Item { kind, .. }) in self.items().into_iter().enumerate() {
                 let x = self.view.iter_location(&self.line_start(line as i32)).x();
                 match kind {
                     Kind::Bullet | Kind::Number(_) => assert!(x > LIST_INDENT as i32),
                     _ => assert_eq!(x, LIST_INDENT as i32, "line {line}"),
+                }
+            }
+        }
+
+        /// Every level starts further in, and wrapped lines where the text does.
+        pub fn check_nesting(&self) {
+            let scale = f64::from(self.zoom()) / 100.0;
+            let x = |at: &gtk::TextIter| f64::from(self.view.iter_location(at).x());
+            let mut root = 0.0;
+            for (line, item) in (0..).zip(self.items()) {
+                let start = self.line_start(line);
+                let mark = x(&mark_of(&start));
+                if item.level == 0 {
+                    root = mark;
+                }
+                let wanted = LEVEL_INDENT * f64::from(item.level);
+                assert!(((mark - root) / scale - wanted).abs() <= 2.0, "line {line} at {scale}");
+                let mut text = start;
+                text.forward_chars(item.skip);
+                let mut wrapped = start;
+                if self.view.forward_display_line(&mut wrapped) && wrapped.line() == line {
+                    let off = (x(&wrapped) - x(&text)) / scale;
+                    // Bullets and numbers are not all as wide as their space.
+                    let most = if matches!(item.kind, Kind::Check(_)) { 2.0 } else { 10.0 };
+                    assert!(off.abs() <= most, "line {line} at {scale}: {off}");
                 }
             }
         }
@@ -2026,7 +2318,8 @@ pub mod tests {
             let mut at = self.buffer.start_iter();
             while !at.is_end() {
                 if at.has_tag(&self.tags.check) {
-                    assert!(at.starts_line() && matches!(at.char(), '☐' | '☑'));
+                    assert!(at == mark_of(&self.line_start(at.line())));
+                    assert!(matches!(at.char(), '☐' | '☑'));
                     lines.push(at.line());
                 }
                 at.forward_char();
@@ -2127,6 +2420,132 @@ pub mod tests {
         assert_eq!(e.boxes(), [1, 2, 3]);
         e.toggle_list(List::Check);
         assert_eq!(e.boxes(), [1, 3]);
+
+        // Tab nests items below the one above, with marks by level.
+        reset("");
+        e.type_text("- a\nb");
+        assert!(e.nest(true));
+        assert_eq!((e.shown().as_str(), e.cursor_at()), ("• a\n\t◦ b", (1, 4)));
+        assert!(e.nest(true));
+        assert_eq!(e.shown(), "• a\n\t◦ b", "only one level at a time");
+        e.type_text("\nc");
+        e.nest(true);
+        e.type_text("\nd");
+        assert_eq!(e.shown(), "• a\n\t◦ b\n\t\t▪ c\n\t\t▪ d");
+        // Enter on an empty item goes up one level at a time.
+        e.type_text("\n\n");
+        assert_eq!(e.line_text(4), "\t◦ ");
+        e.type_text("\n");
+        assert_eq!(e.line_text(4), "• ");
+        e.type_text("\n");
+        assert_eq!((e.line_text(4), e.buffer.line_count()), (String::new(), 5));
+        assert!(!e.nest(true), "a tab in other text");
+        e.type_text("x");
+        assert!(e.markdown().ends_with("- a\n  - b\n    - c\n    - d\nx\n"));
+
+        // Nested numbers are letters, and those around them go on counting.
+        reset("1. a\n2. b\n3. c\n4. d\n");
+        e.select(e.line_start(1).offset(), e.line_end(2).offset());
+        e.nest(true);
+        assert_eq!(e.shown(), "1. a\n\ta. b\n\tb. c\n2. d");
+        assert_eq!(e.markdown(), "1. a\n   1. b\n   2. c\n2. d\n");
+        e.nest(false);
+        assert_eq!(e.shown(), "1. a\n2. b\n3. c\n4. d");
+        e.undo();
+        assert_eq!(e.shown(), "1. a\n\ta. b\n\tb. c\n2. d");
+        e.undo();
+        assert_eq!(e.shown(), "1. a\n2. b\n3. c\n4. d");
+        e.redo();
+        e.go_to_line(2);
+        e.type_text("\ne");
+        assert_eq!(e.shown(), "1. a\n\ta. b\n\tb. c\n\tc. e\n2. d");
+        // Leaving a nested list continues the one around it.
+        e.type_text("\n\n");
+        assert_eq!(e.line_text(4), "2. ");
+
+        // Checkboxes stay checkboxes, and work when nested.
+        reset("- [ ] a\n- [x] b\n");
+        e.nest(true);
+        assert_eq!((e.shown().as_str(), e.boxes()), ("☐ a\n\t☑ b", vec![0, 1]));
+        assert!(e.line_end(1).ends_tag(Some(&e.tags.done)));
+        e.toggle_check(1);
+        e.type_text("\nc");
+        assert_eq!(e.markdown(), "- [ ] a\n  - [ ] b\n  - [ ] c\n");
+        e.toggle_list(List::Bullet);
+        assert_eq!(e.line_text(2), "\t◦ c");
+        e.toggle_list(List::Number);
+        assert_eq!(e.line_text(2), "\ta. c");
+
+        // Nested items move along with theirs, whichever way it goes.
+        let nested = "- a\n- b\n  - c\n    - d\n  - e\n- f\n";
+        reset(nested);
+        e.go_to_line(1);
+        e.nest(true);
+        assert_eq!(e.markdown(), "- a\n  - b\n    - c\n      - d\n    - e\n- f\n");
+        e.nest(false);
+        assert_eq!(e.markdown(), nested);
+        e.nest(false);
+        assert_eq!(e.markdown(), nested);
+        e.go_to_line(0);
+        e.nest(true);
+        assert_eq!(e.markdown(), nested, "nothing to nest the first item in");
+        e.select(e.line_start(1).offset(), e.line_start(2).offset());
+        e.buffer.delete_selection(true, true);
+        assert_eq!(e.markdown(), "- a\n  - c\n    - d\n  - e\n- f\n");
+        e.select(e.line_start(0).offset(), e.line_start(1).offset());
+        e.buffer.delete_selection(true, true);
+        assert_eq!(e.markdown(), "- c\n  - d\n- e\n- f\n");
+
+        // Backspace goes up a level, then ends the list.
+        reset("- a\n  - b\n");
+        for text in ["• b", "b"] {
+            let skip = e.items()[1].skip;
+            e.buffer.place_cursor(&e.buffer.iter_at_line_offset(1, skip).unwrap());
+            e.view.emit_backspace();
+            assert_eq!(e.line_text(1), text);
+        }
+
+        // Edits within a nested prefix.
+        for offset in 0..3 {
+            reset("- a\n  - b\n");
+            e.buffer.place_cursor(&e.buffer.iter_at_line_offset(1, offset).unwrap());
+            e.type_text("x");
+            assert_eq!(e.shown(), "• a\n\t◦ xb", "at {offset}");
+        }
+        for (count, shown) in [(1, "• a\n• b. c"), (2, "• a\n\t b. c"), (3, "• a\nb. c")] {
+            reset("- a\n  - b. c\n");
+            let start = e.line_start(1).offset();
+            let mut from = e.buffer.iter_at_offset(start);
+            if count == 2 {
+                from.forward_char();
+            }
+            let mut to = from;
+            to.forward_chars(if count == 2 { 1 } else { count });
+            e.select(from.offset(), to.offset());
+            e.buffer.delete_selection(true, true);
+            assert_eq!(e.shown(), shown);
+        }
+        e.select(e.line_end(0).offset(), e.line_end(0).offset());
+        reset("- a\n  - b\n");
+        e.select(e.line_end(0).offset(), e.line_start(1).offset());
+        e.buffer.delete_selection(true, true);
+        assert_eq!(e.shown(), "• ab");
+
+        // Text that only looks nested stays as it is.
+        let literal = "- a\n\ta. b\n\t◦ c\n    code\n";
+        reset(literal);
+        assert_eq!(e.items().iter().filter(|item| item.skip > 0).count(), 1);
+        e.type_text("x");
+        assert_eq!(e.markdown(), literal.replace("code", "codex"));
+
+        // A mark typed behind a tab nests too.
+        for (typed, shown) in [("\t- x", "\t◦ x"), ("\t1. x", "\ta. x"), ("\t[] x", "\t☐ x")] {
+            reset("- a\ntext\n");
+            e.select(e.line_start(1).offset(), e.line_end(1).offset());
+            e.buffer.delete_selection(true, true);
+            e.type_text(typed);
+            assert_eq!(e.line_text(1), shown);
+        }
 
         // Undo and redo keep formatting.
         reset("T\nword\n");

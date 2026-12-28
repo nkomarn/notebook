@@ -18,7 +18,8 @@ the design decisions, but I did not write the code and claim no credit for it.
 
 ## Features
 
-- Bold, italic and underlined text, bullet and numbered lists, and checklists
+- Bold, italic and underlined text, bullet and numbered lists, and checklists,
+  which can be nested
 - Saves as you type
 - Focus mode, which grays out everything but the current line
 - Adjustable zoom, and optional full-width text
@@ -46,11 +47,12 @@ run `git pull` and `./install.sh` again.
 | Ctrl+Z / Ctrl+Shift+Z | Undo, redo |
 | Ctrl+Shift+F | Focus mode |
 | Ctrl+Plus / Minus / 0 | Zoom in, out, reset |
+| Tab / Shift+Tab | Nest a list item in the one above, or move it back out |
 | Ctrl+Enter | Tick or untick the current checklist item |
 | `- `, `1. `, `[] ` at the start of a line | Start a list |
 
 A new note is named after its first line. Click the title at the top to rename it.
-Enter continues a list; Enter on an empty item ends it.
+Enter continues a list; Enter on an empty item ends it, or moves a nested item out.
 
 ## Your notes
 
@@ -59,8 +61,8 @@ heading on the first line. The folder button above the note list opens it in you
 file manager. Deleted notes go to the system trash.
 
 The files are standard Markdown, plus `<u>` for underline, which Markdown lacks.
-Syntax the editor has no visual form for (links, code, tables, nested lists) is
-shown as text and kept as is.
+Syntax the editor has no visual form for (links, code, tables) is shown as text
+and kept as is.
 
 Zoom, full width and focus mode apply to all notes and are remembered. These
 settings are stored separately, in `~/.config/notebook/settings.ini`.
