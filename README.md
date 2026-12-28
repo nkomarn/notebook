@@ -1,3 +1,5 @@
+<img src="data/xyz.kyta.Notebook.svg" alt="" width="96">
+
 # Notebook
 
 A memory-conscious notetaking app for Linux, built with GTK4 and libadwaita.
@@ -7,7 +9,7 @@ account and no proprietary format, so you can read them with any text editor,
 back them up like any other files, and take them with you if you ever switch to
 another app.
 
-![A note with a checklist open in Notebook](data/screenshot.png)
+<img src="data/screenshot.png" alt="A note with a checklist open in Notebook" width="720">
 
 ## Made with AI
 
