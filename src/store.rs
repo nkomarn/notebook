@@ -93,6 +93,15 @@ pub fn load(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }
 
+/// Like `load`, but a missing file is not an error.
+pub fn load_if_exists(path: &Path) -> io::Result<Option<String>> {
+    match load(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Replaces the file in one step, so a crash never leaves half a note behind.
 pub fn save(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -114,6 +123,23 @@ pub fn save(path: &Path, text: &str) -> io::Result<()> {
 
 pub fn trash(path: &Path) -> Result<(), glib::Error> {
     gio::File::for_path(path).trash(gio::Cancellable::NONE)
+}
+
+/// Puts another version of a note in the trash. Restoring it from there gives a
+/// separate note.
+pub fn trash_copy(path: &Path, text: &str) -> io::Result<()> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut copy = path.with_file_name(format!("{stem}-other.md"));
+    let mut n = 2;
+    while copy.exists() {
+        copy = path.with_file_name(format!("{stem}-other-{n}.md"));
+        n += 1;
+    }
+    save(&copy, text)?;
+    trash(&copy).map_err(|e| {
+        let _ = fs::remove_file(&copy);
+        io::Error::other(e.to_string())
+    })
 }
 
 /// Brings back a trashed note with its old date, so it keeps its place.

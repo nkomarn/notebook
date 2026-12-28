@@ -69,8 +69,13 @@ tools that already do this well work with any folder:
 - [Syncthing](https://syncthing.net) keeps the folder in sync between devices.
 - [Git](https://git-scm.com) gives you history, and a remote copy if you want one.
 
-Changes made by other programs appear when you return to the note list. Avoid
-changing a note elsewhere while it is open in Notebook: the last save wins.
+If another program changes the note you have open, Notebook loads the new version.
+If you have unsaved changes of your own, it asks which version to keep, and moves
+the other one to the system trash.
+
+When a note is changed on two devices while they are offline, Syncthing keeps both
+versions. The extra one shows up in Notebook as a separate note, from a file with
+`sync-conflict` in its name.
 
 ## Memory use
 

@@ -6,7 +6,7 @@ mod store;
 mod view;
 
 use adw::prelude::*;
-use editor::{Editor, Format};
+use editor::{Editor, Format, SaveError};
 use gtk::{gio, glib};
 use list::NoteList;
 use settings::Settings;
@@ -237,7 +237,9 @@ impl App {
             timer.remove();
         }
         // Pick up files changed by other programs in the meantime.
-        if !self.editing() {
+        if self.editing() {
+            self.editor.check_disk();
+        } else {
             self.list.refresh();
         }
     }
@@ -298,8 +300,10 @@ impl App {
     }
 
     fn new_note(self: &Rc<Self>) {
-        if let Err(e) = self.editor.save() {
-            return self.toast(&format!("Couldn’t save note: {e}"));
+        match self.editor.save() {
+            Ok(()) => {}
+            Err(SaveError::Conflict) => return self.ask_version(Self::new_note),
+            Err(e) => return self.toast(&format!("Couldn’t save note: {e}")),
         }
         self.editor.open_new();
         self.show_editor();
@@ -315,10 +319,50 @@ impl App {
     fn left_editor(self: &Rc<Self>) {
         if let Err(e) = self.editor.save() {
             // Return to the note rather than losing what was written.
-            self.toast(&format!("Couldn’t save note: {e}"));
             self.show_editor();
+            match e {
+                SaveError::Conflict => self.ask_version(|app| {
+                    app.navigation.pop();
+                }),
+                e => self.toast(&format!("Couldn’t save note: {e}")),
+            }
         }
         self.list.refresh();
+    }
+
+    /// Asks which version of the open note to keep, then goes on with what the
+    /// question interrupted.
+    fn ask_version(self: &Rc<Self>, then: fn(&Rc<Self>)) {
+        if self.window.visible_dialog().is_some() {
+            return;
+        }
+        let dialog = adw::AlertDialog::new(
+            Some("Which Version to Keep?"),
+            Some(
+                "This note was changed outside Notebook while you were editing it. \
+                 The version you don’t choose is moved to the trash.",
+            ),
+        );
+        dialog.add_responses(&[
+            ("cancel", "_Cancel"),
+            ("disk", "Use _Disk Version"),
+            ("mine", "_Keep Mine"),
+        ]);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let app = Rc::downgrade(self);
+        dialog.connect_response(None, move |_, response| {
+            if response == "cancel" {
+                return;
+            }
+            with(&app, |app| match app.editor.resolve(response == "mine") {
+                Ok(()) => then(app),
+                // The file changed or vanished again, which the editor shows.
+                Err(SaveError::Conflict) => {}
+                Err(e) => app.toast(&format!("Couldn’t save note: {e}")),
+            });
+        });
+        dialog.present(Some(&self.window));
     }
 
     fn delete(self: &Rc<Self>, note: &Note) {
@@ -348,7 +392,14 @@ impl App {
     }
 
     fn close(self: &Rc<Self>) -> glib::Propagation {
-        let Err(e) = self.editor.save() else { return glib::Propagation::Proceed };
+        let e = match self.editor.save() {
+            Ok(()) => return glib::Propagation::Proceed,
+            Err(SaveError::Conflict) => {
+                self.ask_version(|app| app.window.close());
+                return glib::Propagation::Stop;
+            }
+            Err(e) => e,
+        };
         let dialog = adw::AlertDialog::new(
             Some("Couldn’t Save Note"),
             Some(&format!("{e}\n\nClosing now loses your latest changes.")),
@@ -425,6 +476,263 @@ mod tests {
         let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         files.sort();
         files.iter().map(|f| fs::read_to_string(f).unwrap()).collect()
+    }
+
+    /// Whether a label with this text is in the window, such as in a message.
+    fn says(widget: &impl IsA<gtk::Widget>, text: &str) -> bool {
+        let widget = widget.upcast_ref::<gtk::Widget>();
+        widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == text)
+            || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .any(|child| says(&child, text))
+    }
+
+    /// Closes all messages, including those still waiting for their turn.
+    fn dismiss(app: &App) {
+        fn close(widget: &gtk::Widget) -> bool {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>()
+                && button.icon_name().is_some_and(|name| name == "window-close-symbolic")
+            {
+                button.emit_clicked();
+                return true;
+            }
+            std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                .any(|child| close(&child))
+        }
+        let messages = || {
+            std::iter::successors(app.toasts.first_child(), |child| child.next_sibling())
+                .filter(|child| child != app.navigation.upcast_ref::<gtk::Widget>())
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..50 {
+            if !messages().iter().any(close) {
+                return;
+            }
+            wait(300);
+        }
+        panic!("messages keep coming");
+    }
+
+    /// Other programs changing the open note.
+    fn check_sync(app: &Rc<App>, dir: &Path, trash: &Path) {
+        const UPDATED: &str = "Note updated from disk";
+        const DELETED: &str = "This note was deleted outside Notebook";
+        let e = &app.editor;
+        let path = dir.join("synced.md");
+        let read = || fs::read_to_string(&path).unwrap();
+        // The way Syncthing does it, and most others.
+        let replace = |text: &str| {
+            fs::write(dir.join(".syncthing.synced.md.tmp"), text).unwrap();
+            fs::rename(dir.join(".syncthing.synced.md.tmp"), &path).unwrap();
+        };
+        let open = |text: &str| {
+            dismiss(app);
+            fs::write(&path, text).unwrap();
+            e.open(&path).unwrap();
+            app.show_editor();
+            wait(400);
+            assert!(!e.in_conflict() && !says(&app.toasts, UPDATED));
+        };
+        let trashed = || if trash.exists() { files(trash) } else { Vec::new() };
+        let answer = |response: &str| {
+            let dialog = app.window.visible_dialog().expect("a question");
+            let dialog = dialog.downcast::<adw::AlertDialog>().unwrap();
+            dialog.emit_by_name::<()>("response", &[&response]);
+            dialog.force_close();
+            wait(400);
+        };
+        let start = trashed().len();
+
+        // Without changes here, the new version is loaded, and can be undone.
+        open("# T\n\none\ntwo\n[link](x)\n");
+        e.go_to_line(2);
+        let column = e.cursor_at().1;
+        replace("# New\n\nzero\none\ntwo\n[link](x)\n");
+        wait(600);
+        assert_eq!((e.title().as_str(), e.shown().as_str()), ("New", "zero\none\ntwo\n[link](x)"));
+        assert_eq!(e.cursor_at(), (3, column));
+        assert!(says(&app.toasts, UPDATED) && !e.in_conflict());
+        fs::write(&path, "# New\n\nin place\n").unwrap();
+        wait(1200);
+        assert_eq!(e.shown(), "in place");
+        e.undo();
+        e.undo();
+        assert_eq!(e.shown(), "one\ntwo\n[link](x)");
+        e.save().unwrap();
+        assert_eq!(read(), "# New\n\none\ntwo\n[link](x)\n");
+        e.redo();
+        assert_eq!(e.shown(), "zero\none\ntwo\n[link](x)");
+        e.save().unwrap();
+
+        // Saving is not mistaken for another program.
+        open("a\n");
+        for _ in 0..3 {
+            e.type_text("b");
+            wait(900);
+        }
+        assert!(read().contains("bbb") && !e.in_conflict() && !says(&app.toasts, UPDATED));
+        assert_eq!(trashed().len(), start);
+
+        // With changes here, nothing is written until one version is chosen.
+        for keep_mine in [true, false] {
+            let count = trashed().len();
+            open("# T\n\nbase\n");
+            e.type_text("mine ");
+            replace("# T\n\ntheirs\n");
+            wait(400);
+            assert!(e.in_conflict());
+            e.type_text("too ");
+            wait(700);
+            assert_eq!(read(), "# T\n\ntheirs\n");
+            // The choice is about the newest version.
+            replace("# T\n\nnewest\n");
+            wait(700);
+            assert!(e.in_conflict());
+            if keep_mine {
+                screenshot(app, "conflict-dark.png");
+                let manager = adw::StyleManager::default();
+                manager.set_color_scheme(adw::ColorScheme::ForceLight);
+                app.window.set_default_size(420, 500);
+                screenshot(app, "conflict-narrow.png");
+                manager.set_color_scheme(adw::ColorScheme::ForceDark);
+                app.window.set_default_size(720, 680);
+            }
+            assert_eq!(e.shown(), "mine too base");
+            e.choose(keep_mine);
+            wait(700);
+            assert!(!e.in_conflict());
+            let (mine, newest) = ("# T\n\nmine too base\n", "# T\n\nnewest\n");
+            let (kept, other) = if keep_mine { (mine, newest) } else { (newest, mine) };
+            assert_eq!((read().as_str(), e.markdown().as_str()), (kept, kept));
+            assert_eq!(trashed().len(), count + 1);
+            assert!(trashed().iter().any(|text| text == other));
+            assert!(!dir.join("synced-other.md").exists());
+            e.type_text("x");
+            e.save().unwrap();
+        }
+
+        // Conflicts end by themselves when both sides agree again.
+        open("base\n");
+        let count = trashed().len();
+        e.type_text("x");
+        replace("theirs\n");
+        wait(400);
+        assert!(e.in_conflict());
+        replace("xbase\n");
+        wait(500);
+        assert!(!e.in_conflict());
+        e.type_text("y");
+        replace("theirs\n");
+        wait(400);
+        assert!(e.in_conflict());
+        e.undo();
+        wait(900);
+        assert!(!e.in_conflict());
+        assert_eq!((e.shown().as_str(), read().as_str()), ("theirs", "theirs\n"));
+
+        // Titles count as changes too.
+        open("# T\n\nbase\n");
+        e.enter_title("Mine");
+        replace("# Theirs\n\nbase\n");
+        wait(500);
+        assert!(!e.in_conflict());
+        e.confirm_title();
+        assert!(e.in_conflict());
+        assert_eq!(read(), "# Theirs\n\nbase\n");
+        e.choose(false);
+        assert_eq!(e.title(), "Theirs");
+        assert_eq!(trashed().len(), count + 1);
+        e.enter_title("Theirs");
+        replace("# Again\n\nbase\n");
+        wait(500);
+        e.cancel_title();
+        assert_eq!(e.title(), "Again");
+
+        // Without the watch, saving still notices, and so does coming back.
+        open("base\n");
+        e.stop_watching();
+        e.type_text("x");
+        replace("theirs\n");
+        assert!(matches!(e.save(), Err(SaveError::Conflict)));
+        assert_eq!(read(), "theirs\n");
+        e.choose(false);
+        replace("later\n");
+        app.focused();
+        assert_eq!(e.shown(), "later");
+
+        // If the trash fails, nothing is lost and the question stays.
+        let away = trash.parent().unwrap().with_extension("away");
+        fs::rename(trash.parent().unwrap(), &away).unwrap();
+        fs::write(trash.parent().unwrap(), "in the way").unwrap();
+        e.type_text("x");
+        replace("theirs\n");
+        for keep_mine in [true, false] {
+            assert!(matches!(e.save(), Err(SaveError::Conflict)));
+            e.choose(keep_mine);
+            assert!(e.in_conflict());
+            assert_eq!((read().as_str(), e.shown().as_str()), ("theirs\n", "lxater"));
+            assert!(!dir.join("synced-other.md").exists());
+        }
+        fs::remove_file(trash.parent().unwrap()).unwrap();
+        fs::rename(&away, trash.parent().unwrap()).unwrap();
+
+        // Leaving in any way asks first.
+        let leave: [(&str, fn(&Rc<App>)); 3] = [
+            ("back", |app| {
+                app.navigation.pop();
+            }),
+            ("new", App::new_note),
+            ("close", |app| assert_eq!(app.close(), glib::Propagation::Stop)),
+        ];
+        for (name, leave) in leave {
+            for response in ["cancel", "mine", "disk"] {
+                // Closing for real would end the test.
+                if (name, response) == ("close", "mine") || (name, response) == ("close", "disk") {
+                    continue;
+                }
+                open("base\n");
+                e.type_text("mine ");
+                replace("theirs\n");
+                leave(app);
+                wait(400);
+                assert!(app.editing());
+                if name == "back" && response == "cancel" {
+                    screenshot(app, "conflict-dialog.png");
+                }
+                answer(response);
+                assert_eq!(read(), if response == "mine" { "mine base\n" } else { "theirs\n" });
+                if response == "cancel" {
+                    assert!(app.editing() && e.in_conflict());
+                    assert_eq!(e.shown(), "mine base");
+                    e.choose(true);
+                    assert_eq!(read(), "mine base\n");
+                } else if name == "back" {
+                    assert!(!app.editing());
+                } else {
+                    assert_eq!((app.editing(), e.shown().as_str()), (true, ""));
+                }
+            }
+        }
+
+        // A deleted note stays open, and comes back once it is edited.
+        open("base\n");
+        fs::remove_file(&path).unwrap();
+        wait(600);
+        assert!(says(&app.toasts, DELETED) && !e.in_conflict());
+        assert_eq!(e.shown(), "base");
+        e.save().unwrap();
+        assert!(!path.exists());
+        e.type_text("x");
+        e.save().unwrap();
+        assert_eq!(read(), "xbase\n");
+        app.navigation.pop();
+        wait(400);
+
+        // Notes in the list are not reloaded.
+        dismiss(app);
+        replace("elsewhere\n");
+        wait(600);
+        assert!(!says(&app.toasts, UPDATED));
+        fs::remove_file(&path).unwrap();
     }
 
     /// One test drives the whole UI, because GTK only works on one thread.
@@ -778,6 +1086,9 @@ mod tests {
             e.confirm_title();
             assert_eq!(fs::read_to_string(&path).unwrap(), renamed);
         }
+
+        manager.set_color_scheme(adw::ColorScheme::ForceDark);
+        check_sync(&app, &dir, &data.join("Trash/files"));
 
         // The next start uses the stored zoom.
         app.settings.set_zoom(150).unwrap();

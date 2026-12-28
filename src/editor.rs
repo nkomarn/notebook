@@ -9,10 +9,12 @@ use crate::settings::DEFAULT_ZOOM;
 use crate::store::{self, Store};
 use crate::view::NoteView;
 use adw::prelude::*;
-use gtk::{gdk, glib, graphene, pango};
+use gtk::{gdk, gio, glib, graphene, pango};
 use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -21,8 +23,11 @@ use std::time::{Duration, Instant};
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// Save at least this often while typing without a pause.
 const MAX_SAVE_DELAY: Duration = Duration::from_secs(5);
+/// How long to let other programs finish changing a file before reading it.
+const SETTLE_DELAY: Duration = Duration::from_millis(200);
 /// How long to stop typing for a new note to get its title.
 const TITLE_DELAY: Duration = Duration::from_secs(1);
+const CONFLICT: &str = "This note was changed outside Notebook";
 const NEW_NOTE: &str = "New Note";
 /// Width of the title in characters. Leaves room beside it to drag the window.
 const TITLE_WIDTH: i32 = 36;
@@ -49,6 +54,29 @@ const FADE_STEP_TIME: i64 = 18_000;
 /// the start of a line.
 const CHECK_SCALE: f64 = 0.4;
 const CHECK_SPACING: f64 = 41.0;
+
+/// Why a note was not saved.
+#[derive(Debug)]
+pub enum SaveError {
+    /// Another program changed the file, and the user has yet to pick a version.
+    Conflict,
+    Io(io::Error),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("it was changed outside Notebook"),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Format {
@@ -112,7 +140,7 @@ pub struct Editor {
     tags: Tags,
     format_buttons: Vec<(Format, gtk::ToggleButton)>,
     list_buttons: Vec<(List, gtk::ToggleButton)>,
-    on_error: Box<dyn Fn(&str)>,
+    on_message: Box<dyn Fn(&str)>,
     /// Whether to gray out all lines but the current one.
     focus_mode: Cell<bool>,
     /// Whether lines are fading for focus mode.
@@ -130,7 +158,17 @@ pub struct Editor {
 
     store: Store,
     path: RefCell<Option<PathBuf>>,
+    /// The note as this editor writes it, when it was last loaded or saved.
     saved: RefCell<String>,
+    /// Hash of the file as last read or written, to notice changes by other
+    /// programs. None if there is no file.
+    disk: Cell<Option<u64>>,
+    monitor: RefCell<Option<gio::FileMonitor>>,
+    settle_timer: RefCell<Option<glib::SourceId>>,
+    /// Asks which version to keep after such a change. Shown until decided.
+    conflict_bar: gtk::Revealer,
+    keep_button: gtk::Button,
+    disk_button: gtk::Button,
     sources: RefCell<Sources>,
     save_timer: RefCell<Option<glib::SourceId>>,
     unsaved_since: Cell<Option<Instant>>,
@@ -160,6 +198,25 @@ pub struct Editor {
     starts: RefCell<HashSet<u32>>,
     /// Set while this module edits the buffer itself.
     busy: Cell<bool>,
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Where a line of the old text is in the new one, or about where it was.
+fn follow_line(old: &[Rc<Line>], new: &[Line], line: usize) -> usize {
+    let same_start = old.iter().zip(new).take_while(|(old, new)| ***old == **new).count();
+    let same_end =
+        old.iter().rev().zip(new.iter().rev()).take_while(|(old, new)| ***old == **new).count();
+    let moved = if line >= same_start && line + same_end >= old.len() {
+        (line + new.len()).saturating_sub(old.len())
+    } else {
+        line
+    };
+    moved.min(new.len().saturating_sub(1))
 }
 
 /// How much of a fade has passed after this many steps, slower at both ends.
@@ -205,7 +262,7 @@ fn classify(text: &str, fenced: bool) -> (Kind, i32) {
 }
 
 impl Editor {
-    pub fn new(store: Store, on_error: impl Fn(&str) + 'static) -> Rc<Self> {
+    pub fn new(store: Store, on_message: impl Fn(&str) + 'static) -> Rc<Self> {
         let buffer = gtk::TextBuffer::builder().enable_undo(false).build();
         let tag = |tag: gtk::TextTag| {
             buffer.tag_table().add(&tag);
@@ -350,6 +407,30 @@ impl Editor {
         title_stack.add_named(&title_button, Some("title"));
         title_stack.add_named(&title_entry, Some("rename"));
         layout.add_top_bar(&adw::HeaderBar::builder().title_widget(&title_stack).build());
+        let conflict_label = gtk::Label::builder()
+            .label(CONFLICT)
+            .wrap(true)
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        let choice = |label: &str| {
+            let button = gtk::Button::builder().label(label).use_underline(true).build();
+            button.set_valign(gtk::Align::Center);
+            button
+        };
+        let (disk_button, keep_button) = (choice("Use _Disk Version"), choice("_Keep Mine"));
+        let conflict_box = gtk::Box::builder()
+            .spacing(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        conflict_box.append(&conflict_label);
+        conflict_box.append(&disk_button);
+        conflict_box.append(&keep_button);
+        let conflict_bar = gtk::Revealer::builder().child(&conflict_box).build();
+        layout.add_top_bar(&conflict_bar);
         layout.add_bottom_bar(&toolbar);
         let page = adw::NavigationPage::builder().title(NEW_NOTE).tag("editor").child(&layout).build();
 
@@ -361,7 +442,7 @@ impl Editor {
             tags,
             format_buttons,
             list_buttons,
-            on_error: Box::new(on_error),
+            on_message: Box::new(on_message),
             focus_mode: Cell::default(),
             fading: Cell::default(),
             checking: RefCell::default(),
@@ -373,6 +454,12 @@ impl Editor {
             store,
             path: RefCell::default(),
             saved: RefCell::default(),
+            disk: Cell::default(),
+            monitor: RefCell::default(),
+            settle_timer: RefCell::default(),
+            conflict_bar,
+            keep_button,
+            disk_button,
             sources: RefCell::default(),
             save_timer: RefCell::default(),
             unsaved_since: Cell::default(),
@@ -402,6 +489,15 @@ impl Editor {
 
     fn connect(self: &Rc<Self>) {
         self.connect_title();
+        for (button, keep_mine) in [(&self.keep_button, true), (&self.disk_button, false)] {
+            let this = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                with(&this, |e| {
+                    e.report(e.resolve(keep_mine));
+                    e.view.grab_focus();
+                });
+            });
+        }
         for (format, button) in &self.format_buttons {
             let (this, format) = (Rc::downgrade(self), *format);
             button.connect_clicked(move |_| with(&this, |e| e.toggle_format(format)));
@@ -553,7 +649,7 @@ impl Editor {
                 return glib::Propagation::Proceed;
             }
             with(&this, |e| {
-                e.finish_rename(false);
+                e.cancel_rename();
                 e.view.grab_focus();
             });
             glib::Propagation::Stop
@@ -581,7 +677,13 @@ impl Editor {
         if is_renaming(&self.title_stack) {
             self.finish_rename(true);
             self.autosave();
+            self.check_disk();
         }
+    }
+
+    fn cancel_rename(self: &Rc<Self>) {
+        self.finish_rename(false);
+        self.check_disk();
     }
 
     /// Goes back to showing the title, after changing it to what was entered
@@ -922,13 +1024,11 @@ impl Editor {
         self.finish_rename(false);
         self.cancel_timer();
         self.cancel_title_timer();
-        let (header, body) = markdown::split_header(text);
         self.auto_title.set(self.path.borrow().is_none() && text.is_empty());
-        // A heading above front matter would break it, so leave such files be.
-        let fixed = header.is_none() && body.starts_with("---\n");
-        self.title_button.set_can_target(!fixed);
-        self.title_button.set_focusable(!fixed);
-        self.header.replace(header);
+        self.disk.set(self.path.borrow().is_some().then(|| hash(text)));
+        self.set_conflict(false);
+        self.watch();
+        let body = self.show_header(text);
         let (lines, sources) = markdown::parse(&body);
         self.sources.replace(sources);
         self.set_lines(&lines, 0);
@@ -942,13 +1042,181 @@ impl Editor {
         self.cursor_moved();
     }
 
+    /// Takes the title from a file's text, and returns the rest.
+    fn show_header(&self, text: &str) -> String {
+        let (header, body) = markdown::split_header(text);
+        // A heading above front matter would break it, so leave such files be.
+        let fixed = header.is_none() && body.starts_with("---\n");
+        self.title_button.set_can_target(!fixed);
+        self.title_button.set_focusable(!fixed);
+        self.header.replace(header);
+        body
+    }
+
     fn file_text(&self, lines: &[Rc<Line>]) -> String {
         let body = markdown::serialize(lines, &self.sources.borrow());
         markdown::join_header(self.header.borrow().as_ref(), &body)
     }
 
+    /// The note as it would be saved now.
+    fn current_text(&self) -> String {
+        self.commit();
+        self.file_text(&self.history.borrow()[self.position.get()].lines)
+    }
+
+    // ---- Changes by other programs ----
+
+    /// Notices when another program changes the open file.
+    fn watch(self: &Rc<Self>) {
+        if let Some(timer) = self.settle_timer.take() {
+            timer.remove();
+        }
+        if let Some(old) = self.monitor.take() {
+            old.cancel();
+        }
+        let Some(path) = self.path.borrow().clone() else { return };
+        // Without a monitor, changes are still found before saving.
+        let monitor = gio::File::for_path(path)
+            .monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE);
+        let Ok(monitor) = monitor else { return };
+        let this = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| with(&this, Self::check_disk_soon));
+        self.monitor.replace(Some(monitor));
+    }
+
+    fn check_disk_soon(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(SETTLE_DELAY, move || {
+            with(&this, |e| {
+                e.settle_timer.take();
+                // A note that was left is loaded again when it is next opened.
+                if e.view.is_mapped() {
+                    e.check_disk();
+                }
+            });
+        });
+        if let Some(old) = self.settle_timer.replace(Some(timer)) {
+            old.remove();
+        }
+    }
+
+    /// Loads the file if another program changed it, or asks what to do if
+    /// there are unsaved changes here too.
+    pub fn check_disk(self: &Rc<Self>) {
+        // Checked again once the new title is in.
+        if is_renaming(&self.title_stack) {
+            return;
+        }
+        let Some(path) = self.path.borrow().clone() else { return };
+        // If it can't be read, saving will say so.
+        let Ok(found) = store::load_if_exists(&path) else { return };
+        let on_disk = found.as_deref().map(hash);
+        let Some(found) = found.filter(|_| on_disk != self.disk.get()) else {
+            // Back to the version that was edited here, or gone.
+            if self.disk.replace(on_disk) != on_disk {
+                (self.on_message)("This note was deleted outside Notebook");
+            }
+            if self.set_conflict(false) {
+                self.schedule_save();
+            }
+            return;
+        };
+        let mine = self.current_text();
+        if found == mine {
+            self.disk.set(on_disk);
+            self.saved.replace(mine);
+            self.set_conflict(false);
+        } else if mine == *self.saved.borrow() {
+            self.reload(&found);
+        } else {
+            self.set_conflict(true);
+        }
+    }
+
+    /// Shows a new version of the open file, as a step that can be undone.
+    fn reload(self: &Rc<Self>, text: &str) {
+        self.finish_rename(false);
+        self.cancel_timer();
+        self.cancel_title_timer();
+        let before = self.current_text();
+        let old = self.history.borrow()[self.position.get()].lines.clone();
+        let cursor = self.cursor();
+        let (line, column) = (cursor.line(), cursor.line_offset());
+        let scrolled = self.view.vadjustment().is_some_and(|a| a.value() > 0.0);
+        let top = self.view.line_at_y(self.view.visible_rect().y()).0.line();
+
+        self.auto_title.set(false);
+        let body = self.show_header(text);
+        let (lines, sources) = markdown::parse(&body);
+        // Older steps still need theirs.
+        self.sources.borrow_mut().extend(sources);
+        self.set_lines(&lines, 0);
+        let new = self.lines();
+        let follow = |line: i32| follow_line(&old, &new, line as usize) as i32;
+        let mut at = self.line_start(follow(line));
+        at.forward_chars(column.min(self.line_end(at.line()).line_offset()));
+        self.buffer.place_cursor(&at);
+        if scrolled {
+            self.buffer.move_mark(&self.top, &self.line_start(follow(top)));
+            self.view.scroll_to_mark(&self.top, 0.0, true, 0.0, 0.0);
+        }
+
+        let after = self.current_text();
+        let changed = after != before;
+        self.saved.replace(after);
+        self.disk.set(Some(hash(text)));
+        self.set_conflict(false);
+        self.show_title();
+        self.cursor_moved();
+        if changed {
+            (self.on_message)("Note updated from disk");
+        }
+    }
+
+    /// Shows or hides the choice between versions. Returns whether it was shown.
+    fn set_conflict(&self, conflict: bool) -> bool {
+        let before = self.conflict_bar.reveals_child();
+        self.conflict_bar.set_reveal_child(conflict);
+        if conflict && !before {
+            self.view.announce(CONFLICT, gtk::AccessibleAnnouncementPriority::Medium);
+        }
+        before
+    }
+
+    /// Settles a conflict. The version not chosen goes to the trash.
+    pub fn resolve(self: &Rc<Self>, keep_mine: bool) -> Result<(), SaveError> {
+        self.finish_rename(true);
+        self.cancel_title_timer();
+        self.fix_title();
+        let Some(path) = self.path.borrow().clone() else { return self.write() };
+        let Some(found) = store::load_if_exists(&path)? else {
+            // Deleted by now, so there is no choice left to make.
+            self.check_disk();
+            return if keep_mine { self.write() } else { Err(SaveError::Conflict) };
+        };
+        let mine = self.current_text();
+        if !keep_mine {
+            if mine != found && mine != *self.saved.borrow() {
+                store::trash_copy(&path, &mine)?;
+            }
+            self.reload(&found);
+            return Ok(());
+        }
+        if mine != found && Some(hash(&found)) != self.disk.get() {
+            store::trash_copy(&path, &found)?;
+        }
+        // Writing checks again, in case the file changed once more meanwhile.
+        self.disk.set(Some(hash(&found)));
+        self.saved.replace(found);
+        self.write()?;
+        self.set_conflict(false);
+        Ok(())
+    }
+
+    // ---- Saving ----
+
     /// Settles the title and writes the note if it changed.
-    pub fn save(&self) -> io::Result<()> {
+    pub fn save(self: &Rc<Self>) -> Result<(), SaveError> {
         self.finish_rename(true);
         self.cancel_title_timer();
         self.fix_title();
@@ -956,21 +1224,32 @@ impl Editor {
     }
 
     /// Writes the note if it changed. On failure it stays marked as unsaved.
-    fn write(&self) -> io::Result<()> {
+    fn write(self: &Rc<Self>) -> Result<(), SaveError> {
         self.cancel_timer();
-        self.commit();
-        let text = self.file_text(&self.history.borrow()[self.position.get()].lines);
+        let text = self.current_text();
         if text == *self.saved.borrow() {
             return Ok(());
         }
         let path = self.path.borrow().clone();
         match path {
-            Some(path) => store::save(&path, &text)?,
+            Some(path) => {
+                // Never overwrite what another program wrote.
+                let found = store::load_if_exists(&path)?;
+                let changed = found.as_deref().is_some_and(|f| Some(hash(f)) != self.disk.get());
+                if changed && found.as_ref() != Some(&text) {
+                    self.set_conflict(true);
+                    return Err(SaveError::Conflict);
+                }
+                store::save(&path, &text)?;
+            }
             None => {
                 let path = self.store.create(&text)?;
                 self.path.replace(Some(path));
+                self.watch();
             }
         }
+        self.disk.set(Some(hash(&text)));
+        self.set_conflict(false);
         self.saved.replace(text);
         Ok(())
     }
@@ -984,11 +1263,16 @@ impl Editor {
 
     fn autosave(self: &Rc<Self>) {
         self.report(self.write());
+        if self.conflict_bar.reveals_child() {
+            // Undoing all changes here leaves nothing to choose between.
+            self.check_disk();
+        }
     }
 
-    fn report(&self, saved: io::Result<()>) {
-        if let Err(error) = saved {
-            (self.on_error)(&format!("Couldn’t save note: {error}"));
+    /// Conflicts have their own bar.
+    fn report(&self, saved: Result<(), SaveError>) {
+        if let Err(SaveError::Io(error)) = saved {
+            (self.on_message)(&format!("Couldn’t save note: {error}"));
         }
     }
 
@@ -1569,7 +1853,43 @@ fn with(editor: &Weak<Editor>, f: impl FnOnce(&Rc<Editor>)) {
 pub mod tests {
     use super::*;
 
+    #[test]
+    fn follows_lines() {
+        let parse = |text: &str| markdown::parse(text).0;
+        let old: Vec<_> = parse("a\nb\nc\nd\n").into_iter().map(Rc::new).collect();
+        for (new, line, expected) in [
+            ("a\nb\nc\nd\n", 2, 2),
+            ("new\na\nb\nc\nd\n", 2, 3),
+            ("a\nb\nc\nd\nnew\n", 2, 2),
+            ("c\nd\n", 3, 1),
+            ("a\nb\nchanged\nd\n", 2, 2),
+            ("other\n", 3, 0),
+            ("", 3, 0),
+        ] {
+            assert_eq!(follow_line(&old, &parse(new), line), expected, "{new:?}");
+        }
+    }
+
     impl Editor {
+        pub fn in_conflict(&self) -> bool {
+            self.conflict_bar.reveals_child()
+        }
+
+        pub fn choose(&self, keep_mine: bool) {
+            let button = if keep_mine { &self.keep_button } else { &self.disk_button };
+            button.emit_clicked();
+        }
+
+        /// Leaves only the check before saving.
+        pub fn stop_watching(&self) {
+            self.monitor.take().unwrap().cancel();
+        }
+
+        /// Line and column.
+        pub fn cursor_at(&self) -> (i32, i32) {
+            (self.cursor().line(), self.cursor().line_offset())
+        }
+
         pub fn type_text(&self, text: &str) {
             for c in text.chars() {
                 self.view.emit_insert_at_cursor(&c.to_string());
@@ -1600,8 +1920,8 @@ pub mod tests {
             self.title_entry.emit_activate();
         }
 
-        pub fn cancel_title(&self) {
-            self.finish_rename(false);
+        pub fn cancel_title(self: &Rc<Self>) {
+            self.cancel_rename();
         }
 
         pub fn shown(&self) -> String {
