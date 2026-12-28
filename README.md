@@ -54,7 +54,7 @@ Enter continues a list; Enter on an empty item ends it.
 
 ## Your notes
 
-Each note is one `.md` file in `~/.local/share/notes`, with its title as the
+Each note is one `.md` file in `~/.local/share/notebook`, with its title as the
 heading on the first line. The folder button above the note list opens it in your
 file manager. Deleted notes go to the system trash.
 
@@ -63,7 +63,7 @@ Syntax the editor has no visual form for (links, code, tables, nested lists) is
 shown as text and kept as is.
 
 Zoom, full width and focus mode apply to all notes and are remembered. These
-settings are stored separately, in `~/.config/notes/settings.ini`.
+settings are stored separately, in `~/.config/notebook/settings.ini`.
 
 ## Backup and sync
 

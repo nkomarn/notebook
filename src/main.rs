@@ -69,9 +69,8 @@ fn main() -> glib::ExitCode {
     });
     let main: OnceCell<Rc<App>> = OnceCell::new();
     app.connect_activate(move |app| {
-        // These folders keep the name from before the app was called Notebook.
-        let store = Store::new(glib::user_data_dir().join("notes"));
-        let settings = Settings::new(glib::user_config_dir().join("notes"));
+        let store = Store::new(glib::user_data_dir().join("notebook"));
+        let settings = Settings::new(glib::user_config_dir().join("notebook"));
         main.get_or_init(|| App::new(app, store, settings)).window.present();
     });
     app.run()
