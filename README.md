@@ -55,7 +55,8 @@ Enter continues a list; Enter on an empty item ends it.
 ## Your notes
 
 Each note is one `.md` file in `~/.local/share/notes`, with its title as the
-heading on the first line. Deleted notes go to the system trash.
+heading on the first line. The folder button above the note list opens it in your
+file manager. Deleted notes go to the system trash.
 
 The files are standard Markdown, plus `<u>` for underline, which Markdown lacks.
 Syntax the editor has no visual form for (links, code, tables, nested lists) is

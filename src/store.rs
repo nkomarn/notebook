@@ -24,6 +24,12 @@ impl Store {
         Self { dir }
     }
 
+    /// The folder with all notes, which is created if there are none yet.
+    pub fn folder(&self) -> io::Result<&Path> {
+        fs::create_dir_all(&self.dir)?;
+        Ok(&self.dir)
+    }
+
     /// All readable notes, most recently changed first.
     pub fn list(&self) -> io::Result<Vec<Note>> {
         let entries = match fs::read_dir(&self.dir) {
@@ -157,6 +163,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("notes-store-{}", std::process::id()));
         let store = Store::new(dir.clone());
         assert!(store.list().unwrap().is_empty());
+        assert!(!dir.exists());
+        assert!(store.folder().unwrap().is_dir());
 
         let a = store.create("# First\n\n- [ ] milk\n").unwrap();
         let b = store.create("# **Second**\n").unwrap();

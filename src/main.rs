@@ -163,6 +163,7 @@ impl App {
             this.window.add_action(&action);
         };
         action("new", Self::new_note);
+        action("open-folder", Self::open_folder);
         action("bold", |app| app.edit(|e| e.toggle_format(Format::Bold)));
         action("italic", |app| app.edit(|e| e.toggle_format(Format::Italic)));
         action("underline", |app| app.edit(|e| e.toggle_format(Format::Underline)));
@@ -307,6 +308,24 @@ impl App {
         }
         self.editor.open_new();
         self.show_editor();
+    }
+
+    /// Shows the notes in the file manager.
+    fn open_folder(self: &Rc<Self>) {
+        let folder = match self.list.folder() {
+            Ok(folder) => gio::File::for_path(folder),
+            Err(e) => return self.toast(&format!("Couldn’t open notes folder: {e}")),
+        };
+        let app = Rc::downgrade(self);
+        gtk::FileLauncher::new(Some(&folder)).launch(
+            Some(&self.window),
+            gio::Cancellable::NONE,
+            move |opened| {
+                if let Err(e) = opened {
+                    with(&app, |app| app.toast(&format!("Couldn’t open notes folder: {e}")));
+                }
+            },
+        );
     }
 
     fn open(&self, note: &Note) {

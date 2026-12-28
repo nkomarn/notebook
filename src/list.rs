@@ -4,6 +4,8 @@ use crate::store::{Note, Store};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
+use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,6 +68,13 @@ impl NoteList {
             .build();
         let header = adw::HeaderBar::new();
         header.pack_start(&add);
+        let folder = gtk::Button::builder()
+            .icon_name("folder-symbolic")
+            .tooltip_text("Open Notes Folder")
+            .action_name("win.open-folder")
+            .build();
+        folder.update_property(&[gtk::accessible::Property::Label("Open Notes Folder")]);
+        header.pack_end(&folder);
         let layout = adw::ToolbarView::builder().content(&stack).build();
         layout.add_top_bar(&header);
         let page = adw::NavigationPage::builder().title("Notebook").tag("list").child(&layout).build();
@@ -89,6 +98,10 @@ impl NoteList {
             }
         });
         list
+    }
+
+    pub fn folder(&self) -> io::Result<&Path> {
+        self.store.folder()
     }
 
     pub fn refresh(self: &Rc<Self>) {
