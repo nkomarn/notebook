@@ -42,19 +42,20 @@ run `git pull` and `./install.sh` again.
 
 | Keys | Action |
 |---|---|
-| Ctrl+N | New note |
-| Ctrl+B / I / U | Bold, italic, underline |
-| Ctrl+K | Link the selected text, or edit the link at the cursor |
-| Ctrl+click | Open a link |
-| Ctrl+Z / Ctrl+Shift+Z | Undo, redo |
-| Ctrl+Shift+F | Focus mode |
-| Ctrl+Plus / Minus / 0 | Zoom in, out, reset |
-| Tab / Shift+Tab | Nest a list item in the one above, or move it back out |
-| Ctrl+Enter | Tick or untick the current checklist item |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> | New note |
+| <kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>I</kbd> / <kbd>U</kbd> | Bold, italic, underline |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Link the selected text, or edit the link at the cursor |
+| <kbd>Ctrl</kbd>+click | Open a link |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> | Undo, redo |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | Focus mode |
+| <kbd>Ctrl</kbd>+<kbd>Plus</kbd> / <kbd>Minus</kbd> / <kbd>0</kbd> | Zoom in, out, reset |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Nest a list item in the one above, or move it back out |
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Tick or untick the current checklist item |
 | `- `, `1. `, `[] ` at the start of a line | Start a list |
 
 A new note is named after its first line. Click the title at the top to rename it.
-Enter continues a list; Enter on an empty item ends it, or moves a nested item out.
+<kbd>Enter</kbd> continues a list; <kbd>Enter</kbd> on an empty item ends it, or
+moves a nested item out.
 
 ## Your notes
 
