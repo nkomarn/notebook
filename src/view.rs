@@ -66,7 +66,19 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for NoteView {}
+    impl WidgetImpl for NoteView {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            // GTK measures changed lines right before it draws the text, which is
+            // after the layer with the checkboxes. If it didn't get to that
+            // earlier, they would stay where they were before the change. So have
+            // it draw once for nothing first.
+            let version = self.look.borrow().as_ref().map(|look| look.version);
+            if version != Some(self.version.get()) {
+                self.parent_snapshot(&gtk::Snapshot::new());
+            }
+            self.parent_snapshot(snapshot);
+        }
+    }
 
     impl TextViewImpl for NoteView {
         fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {

@@ -607,6 +607,29 @@ mod tests {
         }
     }
 
+    /// Where the tops of all empty checkboxes in the view are.
+    fn boxes(view: &view::NoteView) -> Vec<f32> {
+        use adw::subclass::prelude::ObjectSubclassIsExt;
+        use gtk::gsk::*;
+        fn find(node: &RenderNode, y: f32, found: &mut Vec<f32>) {
+            if let Some(border) = node.downcast_ref::<BorderNode>() {
+                found.push(y + border.outline().bounds().y());
+            } else if let Some(all) = node.downcast_ref::<ContainerNode>() {
+                (0..all.n_children()).for_each(|i| find(&all.child(i), y, found));
+            } else if let Some(moved) = node.downcast_ref::<TransformNode>() {
+                find(&moved.child(), y + moved.transform().to_translate().1, found);
+            } else if let Some(clip) = node.downcast_ref::<ClipNode>() {
+                find(&clip.child(), y, found);
+            }
+        }
+        // Not with a paintable, which stays empty while a new layout is due.
+        let snapshot = gtk::Snapshot::new();
+        adw::subclass::prelude::WidgetImpl::snapshot(view.imp(), &snapshot);
+        let mut found = Vec::new();
+        find(&snapshot.to_node().unwrap(), 0.0, &mut found);
+        found
+    }
+
     fn files(dir: &Path) -> Vec<String> {
         let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         files.sort();
@@ -874,6 +897,20 @@ mod tests {
             }
         }
         e.set_zoom(100);
+
+        // Checkboxes move along with their text, even in a frame that is drawn
+        // before GTK has measured a new line above them.
+        open("text\n- [ ] a\n- [ ] b\n- [ ] c\n");
+        wait(400);
+        let before = boxes(&e.view);
+        assert_eq!(before.len(), 3);
+        e.go_to_line(0);
+        e.type_text("\n");
+        let first = boxes(&e.view);
+        wait(400);
+        let settled = boxes(&e.view);
+        assert!(settled[0] > before[0], "{settled:?} after {before:?}");
+        assert_eq!(first, settled, "before: {before:?}");
 
         // Pure white on dark, and the opposite on light.
         open("# Links\n\nplain text, [a link](https://a.b) and *italic*\n- [ ] do [this](c.d)\n- [x] did [that](c.d)\n- see [**bold** link](e.f)\n");
